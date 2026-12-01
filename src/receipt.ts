@@ -254,7 +254,7 @@ export function recoverReceiptSigner(text: string, signatureHex: string): string
     throw new TypeError('Receipt signature must be 65 recoverable bytes of hex');
   }
   let recovery = Number.parseInt(clean.slice(128, 130), 16);
-  if (recovery >= 27 && recovery <= 30) recovery -= 27;
+  if (recovery === 27 || recovery === 28) recovery -= 27;
   if (recovery !== 0 && recovery !== 1) {
     throw new TypeError(`Unsupported recovery id ${clean.slice(128, 130)}`);
   }
@@ -302,6 +302,47 @@ function exactlyOneEvent(receipt: Receipt, type: string): ReceiptEvent | undefin
 
 function isReceiptBody(value: unknown): value is ReceiptBody {
   return typeof value === 'string' || value instanceof Uint8Array;
+}
+
+function normalizeEthAddress(address: string): string {
+  const clean = address.trim().toLowerCase().replace(/^0x/, '');
+  return `0x${clean}`;
+}
+
+function resolveAttestedAddress(attestation: AttestationResponse): {
+  address?: string;
+  error?: string;
+} {
+  const rawAddress = attestation.signing_address;
+  const normalizedRaw =
+    typeof rawAddress === 'string' && rawAddress.trim().length > 0
+      ? normalizeEthAddress(rawAddress)
+      : undefined;
+
+  const signingKey = attestation.signing_key || attestation.signing_public_key;
+  if (signingKey !== undefined) {
+    if (typeof signingKey !== 'string') {
+      return { error: 'attestation signing_key is not a string' };
+    }
+    let derived: string;
+    try {
+      derived = `0x${toHex(deriveEthAddress(signingKey))}`;
+    } catch (error: unknown) {
+      return {
+        error: `failed to derive attested signing address from signing_key: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      };
+    }
+    if (normalizedRaw !== undefined && normalizedRaw !== derived) {
+      return {
+        error: `attestation signing_address ${normalizedRaw} does not match signing_key address ${derived}`,
+      };
+    }
+    return { address: derived };
+  }
+
+  return { address: normalizedRaw };
 }
 
 /**
@@ -509,17 +550,30 @@ export async function verifyReceipt(
 
   const rawAttestationAddress = attestation.signing_address;
   const rawSignatureAddress = signatureResponse.signing_address;
-  const attestationAddress =
-    typeof rawAttestationAddress === 'string' ? rawAttestationAddress.toLowerCase() : undefined;
+  const resolvedAttestation = resolveAttestedAddress(attestation);
+  const attestationAddress = resolvedAttestation.address;
   const signatureAddress =
-    typeof rawSignatureAddress === 'string' ? rawSignatureAddress.toLowerCase() : undefined;
-  if (rawAttestationAddress !== undefined || rawSignatureAddress !== undefined) {
+    typeof rawSignatureAddress === 'string' && rawSignatureAddress.trim().length > 0
+      ? normalizeEthAddress(rawSignatureAddress)
+      : undefined;
+  if (
+    resolvedAttestation.error ||
+    rawAttestationAddress !== undefined ||
+    rawSignatureAddress !== undefined
+  ) {
+    const crossCheckOk = Boolean(
+      !resolvedAttestation.error &&
+        attestationAddress &&
+        signatureAddress &&
+        attestationAddress === signatureAddress
+    );
     add(
       'signing_address_cross_check',
-      Boolean(attestationAddress && signatureAddress && attestationAddress === signatureAddress),
-      attestationAddress && signatureAddress && attestationAddress === signatureAddress
+      crossCheckOk,
+      crossCheckOk
         ? undefined
-        : `${signatureAddress ?? 'missing'} vs attestation ${attestationAddress ?? 'missing'}`
+        : resolvedAttestation.error ??
+          `${signatureAddress ?? 'missing'} vs attestation ${attestationAddress ?? 'missing'}`
     );
   }
 
@@ -550,7 +604,9 @@ export async function verifyReceipt(
           : `signature covers "${signedText}", receipt hashes give "${expectedText}"`
     );
 
-    if (!attestationAddress) {
+    if (resolvedAttestation.error) {
+      add('signature_recovers_to_attested_key', false, resolvedAttestation.error);
+    } else if (!attestationAddress) {
       add(
         'signature_recovers_to_attested_key',
         false,

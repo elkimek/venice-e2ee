@@ -17,7 +17,7 @@ export declare function createVeniceE2EE(options: VeniceE2EEOptions): {
     clearSession: () => void;
 };
 export declare function isE2EEModel(modelId: string): boolean;
-export type { VeniceE2EEOptions, E2EESession, EncryptedPayload, DcapVerifier, DcapVerifyResult, ExpectedTdxMeasurements, TdxMeasurements, } from './types.js';
+export type { VeniceE2EEOptions, E2EESession, EncryptedPayload, DcapVerifier, DcapVerifyResult, GpuVerifier, GpuVerifyResult, NvidiaGpuClaims, ExpectedTdxMeasurements, TdxMeasurements, } from './types.js';
 export type { AttestationResponse, AttestationResult, AttestationVerificationOptions, ServerVerification, } from './attestation.js';
 export { verifyAttestation, deriveEthAddress } from './attestation.js';
 export { verifyReceipt, receiptSigningBytes, recoverReceiptSigner, jcsStringify, sha256Prefixed, BODY_BINDING_CHECKS, hashReceiptBody, computeWorkloadId, computeWorkloadKeysetDigest, } from './receipt.js';

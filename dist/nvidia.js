@@ -29,6 +29,14 @@ function toGpuClaims(claims) {
         eatNonce: readString(claims, 'eat_nonce'),
     };
 }
+function setOwn(target, key, value) {
+    Object.defineProperty(target, key, {
+        value,
+        enumerable: true,
+        configurable: true,
+        writable: true,
+    });
+}
 /**
  * NRAS answers with a detached EAT bundle:
  *   [["JWT", "<overall token>"], { "GPU-0": "<token>", ... }]
@@ -50,7 +58,7 @@ function parseNrasResponse(body) {
         if (typeof token !== 'string') {
             throw new Error(`NRAS response carries an invalid token for GPU ${name}`);
         }
-        perGpu[name] = token;
+        setOwn(perGpu, name, token);
     }
     return { overall: head[1], perGpu };
 }
@@ -71,13 +79,18 @@ export function createNvidiaVerifier(options = {}) {
         // `arch` is read for reporting only. The payload itself is forwarded
         // untouched; parsing it here must never change what gets submitted.
         let arch = null;
+        let parsed;
         try {
-            const parsed = JSON.parse(nvidiaPayload);
-            arch = typeof parsed.arch === 'string' ? parsed.arch : null;
+            parsed = JSON.parse(nvidiaPayload);
         }
         catch {
             throw new Error('nvidia_payload is not valid JSON');
         }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('nvidia_payload must be a JSON object');
+        }
+        const payloadObj = parsed;
+        arch = typeof payloadObj.arch === 'string' ? payloadObj.arch : null;
         const response = await doFetch(nrasUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -96,7 +109,7 @@ export function createNvidiaVerifier(options = {}) {
         const overallClaims = await readClaims(overall);
         const gpus = {};
         for (const [name, token] of Object.entries(perGpu)) {
-            gpus[name] = toGpuClaims(await readClaims(token));
+            setOwn(gpus, name, toGpuClaims(await readClaims(token)));
         }
         return {
             overallResult: readBoolean(overallClaims, 'x-nvidia-overall-att-result') === true,

@@ -142,8 +142,8 @@ interface Tlv {
   next: number;
 }
 
-function readTlv(der: Uint8Array, offset: number): Tlv {
-  if (offset + 2 > der.length) throw new Error('Certificate is truncated');
+function readTlv(der: Uint8Array, offset: number, limit = der.length): Tlv {
+  if (offset + 2 > limit) throw new Error('Certificate is truncated');
   const tag = der[offset];
   let p = offset + 1;
   let len = der[p++];
@@ -152,46 +152,94 @@ function readTlv(der: Uint8Array, offset: number): Tlv {
     if (count === 0 || count > 4) throw new Error('Unsupported certificate length encoding');
     len = 0;
     for (let i = 0; i < count; i++) {
-      if (p >= der.length) throw new Error('Certificate is truncated');
+      if (p >= limit) throw new Error('Certificate is truncated');
       len = len * 256 + der[p++];
     }
   }
   const valueEnd = p + len;
-  if (valueEnd > der.length) throw new Error('Certificate is truncated');
+  if (valueEnd > limit) throw new Error('Certificate is truncated');
   return { tag, valueStart: p, valueEnd, next: valueEnd };
 }
 
 const TAG_INTEGER = 0x02;
+const TAG_BIT_STRING = 0x03;
 const TAG_SEQUENCE = 0x30;
 const TAG_UTC_TIME = 0x17;
 const TAG_GENERALIZED_TIME = 0x18;
 const TAG_CONTEXT_0 = 0xa0;
 
+const UTC_TIME_PATTERN = /^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/;
+const GENERALIZED_TIME_PATTERN = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})Z$/;
+
 function parseAsn1Time(der: Uint8Array, tlv: Tlv): number {
   const text = new TextDecoder().decode(der.subarray(tlv.valueStart, tlv.valueEnd));
   let year: number;
-  let rest: string;
+  let match: RegExpExecArray | null;
   if (tlv.tag === TAG_UTC_TIME) {
     // YYMMDDHHMMSSZ, with the RFC 5280 pivot at 50.
-    const yy = Number(text.slice(0, 2));
+    match = UTC_TIME_PATTERN.exec(text);
+    if (!match) throw new Error('Certificate validity is not a valid UTCTime');
+    const yy = Number(match[1]);
     year = yy >= 50 ? 1900 + yy : 2000 + yy;
-    rest = text.slice(2);
   } else if (tlv.tag === TAG_GENERALIZED_TIME) {
-    year = Number(text.slice(0, 4));
-    rest = text.slice(4);
+    match = GENERALIZED_TIME_PATTERN.exec(text);
+    if (!match) throw new Error('Certificate validity is not a valid GeneralizedTime');
+    year = Number(match[1]);
   } else {
     throw new Error('Certificate validity is not an ASN.1 time');
   }
-  const value = Date.UTC(
-    year,
-    Number(rest.slice(0, 2)) - 1,
-    Number(rest.slice(2, 4)),
-    Number(rest.slice(4, 6)),
-    Number(rest.slice(6, 8)),
-    Number(rest.slice(8, 10)) || 0
-  );
-  if (Number.isNaN(value)) throw new Error('Certificate validity is not a parsable time');
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    month < 1 || month > 12 ||
+    day < 1 || day > 31 ||
+    hour > 23 || minute > 59 || second > 59
+  ) {
+    throw new Error('Certificate validity has out-of-range time fields');
+  }
+  const value = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(value);
+  if (
+    Number.isNaN(value) ||
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    throw new Error('Certificate validity is not a parsable time');
+  }
   return value;
+}
+
+/**
+ * Walk Certificate -> TBSCertificate -> {version?, serialNumber, signature,
+ * issuer, validity, subject?, subjectPublicKeyInfo?} in RFC 5280 order.
+ */
+function parseTbsFields(der: Uint8Array): {
+  tbs: Tlv;
+  validity: Tlv;
+} {
+  const cert = readTlv(der, 0, der.length);
+  if (cert.tag !== TAG_SEQUENCE) throw new Error('Certificate is not a DER SEQUENCE');
+  if (cert.next !== der.length) throw new Error('Certificate has unexpected trailing bytes');
+
+  const tbs = readTlv(der, cert.valueStart, cert.valueEnd);
+  if (tbs.tag !== TAG_SEQUENCE) throw new Error('Certificate has no TBSCertificate');
+
+  let field = readTlv(der, tbs.valueStart, tbs.valueEnd);
+  if (field.tag === TAG_CONTEXT_0) field = readTlv(der, field.next, tbs.valueEnd); // optional version
+  if (field.tag !== TAG_INTEGER) throw new Error('Certificate has no serial number');
+  field = readTlv(der, field.next, tbs.valueEnd);
+  if (field.tag !== TAG_SEQUENCE) throw new Error('Certificate has no signature algorithm');
+  field = readTlv(der, field.next, tbs.valueEnd);
+  if (field.tag !== TAG_SEQUENCE) throw new Error('Certificate has no issuer');
+
+  const validity = readTlv(der, field.next, tbs.valueEnd);
+  if (validity.tag !== TAG_SEQUENCE) throw new Error('Certificate has no validity period');
+
+  return { tbs, validity };
 }
 
 /**
@@ -201,29 +249,36 @@ function parseAsn1Time(der: Uint8Array, tlv: Tlv): number {
  * issuer, validity}, which is fixed ordering in RFC 5280.
  */
 export function certificateValidity(der: Uint8Array): { notBefore: number; notAfter: number } {
-  const cert = readTlv(der, 0);
-  if (cert.tag !== TAG_SEQUENCE) throw new Error('Certificate is not a DER SEQUENCE');
-
-  const tbs = readTlv(der, cert.valueStart);
-  if (tbs.tag !== TAG_SEQUENCE) throw new Error('Certificate has no TBSCertificate');
-
-  let field = readTlv(der, tbs.valueStart);
-  if (field.tag === TAG_CONTEXT_0) field = readTlv(der, field.next); // optional version
-  if (field.tag !== TAG_INTEGER) throw new Error('Certificate has no serial number');
-  field = readTlv(der, field.next);
-  if (field.tag !== TAG_SEQUENCE) throw new Error('Certificate has no signature algorithm');
-  field = readTlv(der, field.next);
-  if (field.tag !== TAG_SEQUENCE) throw new Error('Certificate has no issuer');
-
-  const validity = readTlv(der, field.next);
-  if (validity.tag !== TAG_SEQUENCE) throw new Error('Certificate has no validity period');
-
-  const notBefore = readTlv(der, validity.valueStart);
-  const notAfter = readTlv(der, notBefore.next);
+  const { validity } = parseTbsFields(der);
+  const notBefore = readTlv(der, validity.valueStart, validity.valueEnd);
+  const notAfter = readTlv(der, notBefore.next, validity.valueEnd);
+  if (notAfter.next !== validity.valueEnd) {
+    throw new Error('Certificate validity contains unexpected trailing fields');
+  }
   return {
     notBefore: parseAsn1Time(der, notBefore),
     notAfter: parseAsn1Time(der, notAfter),
   };
+}
+
+/** Extract the raw subjectPublicKey BIT STRING bytes (without the unused-bits octet). */
+function extractSpkiPublicKeyBytes(der: Uint8Array): Uint8Array {
+  const { tbs, validity } = parseTbsFields(der);
+  const subject = readTlv(der, validity.next, tbs.valueEnd);
+  if (subject.tag !== TAG_SEQUENCE) throw new Error('Certificate has no subject');
+  const spki = readTlv(der, subject.next, tbs.valueEnd);
+  if (spki.tag !== TAG_SEQUENCE) throw new Error('Certificate has no SubjectPublicKeyInfo');
+  const algId = readTlv(der, spki.valueStart, spki.valueEnd);
+  if (algId.tag !== TAG_SEQUENCE) throw new Error('Certificate SPKI has no AlgorithmIdentifier');
+  const bitString = readTlv(der, algId.next, spki.valueEnd);
+  if (bitString.tag !== TAG_BIT_STRING || bitString.next !== spki.valueEnd) {
+    throw new Error('Certificate SPKI has no subjectPublicKey BIT STRING');
+  }
+  const raw = der.subarray(bitString.valueStart, bitString.valueEnd);
+  if (raw.length < 2 || raw[0] !== 0x00) {
+    throw new Error('Certificate SPKI BIT STRING has invalid unused-bits prefix');
+  }
+  return raw.subarray(1);
 }
 
 /** Split a JWT into its three parts, rejecting anything that is not one. */
@@ -280,6 +335,7 @@ export function createNrasTokenVerifier(options: NrasTokenVerifierOptions = {}):
   let cache: Map<string, JwksKey> | null = null;
   let cachedAt = 0;
   let lastFetchAt = 0;
+  let lastFailedFetchAt = 0;
   let inFlight: Promise<Map<string, JwksKey>> | null = null;
 
   async function fetchJwks(): Promise<Map<string, JwksKey>> {
@@ -291,24 +347,30 @@ export function createNrasTokenVerifier(options: NrasTokenVerifierOptions = {}):
     // outage into a stampede against the thing that is already struggling.
     lastFetchAt = now();
 
-    const response = await doFetch(jwksUrl, { headers: { Accept: 'application/json' } });
-    if (!response.ok) {
-      throw new Error(`Could not fetch NVIDIA JWKS (${response.status})`);
-    }
-    const body = (await response.json()) as { keys?: unknown };
-    if (!body || !Array.isArray(body.keys)) {
-      throw new Error('NVIDIA JWKS has no keys array');
-    }
+    try {
+      const response = await doFetch(jwksUrl, { headers: { Accept: 'application/json' } });
+      if (!response.ok) {
+        throw new Error(`Could not fetch NVIDIA JWKS (${response.status})`);
+      }
+      const body = (await response.json()) as { keys?: unknown };
+      if (!body || !Array.isArray(body.keys)) {
+        throw new Error('NVIDIA JWKS has no keys array');
+      }
 
-    const keys = new Map<string, JwksKey>();
-    for (const entry of body.keys as JwksKey[]) {
-      if (entry && typeof entry.kid === 'string') keys.set(entry.kid, entry);
-    }
-    if (keys.size === 0) throw new Error('NVIDIA JWKS contains no usable keys');
+      const keys = new Map<string, JwksKey>();
+      for (const entry of body.keys as JwksKey[]) {
+        if (entry && typeof entry.kid === 'string') keys.set(entry.kid, entry);
+      }
+      if (keys.size === 0) throw new Error('NVIDIA JWKS contains no usable keys');
 
-    cache = keys;
-    cachedAt = now();
-    return keys;
+      cache = keys;
+      cachedAt = now();
+      lastFailedFetchAt = 0;
+      return keys;
+    } catch (error) {
+      lastFailedFetchAt = now();
+      throw error;
+    }
   }
 
   /** Fetch at most once concurrently; parallel sessions share one round trip. */
@@ -340,28 +402,32 @@ export function createNrasTokenVerifier(options: NrasTokenVerifierOptions = {}):
    * withdrawn key stays trusted, not to save a request.
    */
   async function keyFor(kid: string): Promise<JwksKey> {
-    const fresh = cache !== null && now() - cachedAt < cacheTtlMs;
+    const current = now();
+    const expired = cache !== null && current - cachedAt >= cacheTtlMs;
+    const fresh = cache !== null && !expired;
     if (fresh && cache!.has(kid)) return cache!.get(kid)!;
 
-    // A fetch already running is not a recent failure — join it. Without this,
-    // requests arriving during the very first fetch get turned away by a
-    // backoff meant for failures, while the fetch that would answer them is
-    // still in flight. `lastFetchAt` is stamped before the request precisely so
-    // failures back off, which makes an in-flight fetch look identical to one.
-    //
-    // Otherwise the backoff covers every refetch, warm cache or not: on a cold
-    // start against a failing NVIDIA, each session would retry and aim a
-    // stampede at a service already in trouble.
-    if (inFlight !== null || now() - lastFetchAt > MIN_REFETCH_INTERVAL_MS) {
+    // A fetch already running is not a recent failure — join it.
+    // On TTL expiry, refetch unless a recent fetch failed (so short TTLs
+    // refresh normally without getting trapped by the unknown-kid throttle).
+    // On an unknown kid while the cache is still fresh (or cold start after a
+    // failure), enforce MIN_REFETCH_INTERVAL_MS to prevent request floods.
+    const canRefetch =
+      inFlight !== null ||
+      (expired
+        ? lastFailedFetchAt === 0 || current - lastFailedFetchAt > MIN_REFETCH_INTERVAL_MS
+        : current - lastFetchAt > MIN_REFETCH_INTERVAL_MS);
+
+    if (canRefetch) {
       const keys = await loadJwks();
       const key = keys.get(kid);
       if (key) return key;
       throw new Error(`NVIDIA JWKS has no key for kid ${kid}`);
     }
 
-    if (cache === null) {
+    if (cache === null || expired) {
       throw new Error(
-        'NVIDIA JWKS could not be fetched, and no key set is cached from an earlier attempt. ' +
+        'NVIDIA JWKS could not be refreshed after a recent failure. ' +
         `Waiting ${Math.ceil(MIN_REFETCH_INTERVAL_MS / 1000)}s before asking NVIDIA again.`
       );
     }
@@ -385,28 +451,32 @@ export function createNrasTokenVerifier(options: NrasTokenVerifierOptions = {}):
   }
 
   /**
-   * Require the leaf certificate to carry the same public key as the JWK.
-   *
-   * This is a containment check on the uncompressed EC point rather than an
-   * ASN.1 parse: the point is 97 bytes and appears verbatim in the DER SPKI, so
-   * finding it is sufficient to show the two agree, without a certificate
-   * parser to get wrong.
+   * Require the leaf certificate's SubjectPublicKeyInfo to carry the exact
+   * uncompressed P-384 public key from the JWK.
    */
   function leafCarriesKey(leafDer: Uint8Array, key: JwksKey): boolean {
     const x = base64UrlToBytes(key.x!);
     const y = base64UrlToBytes(key.y!);
+    if (x.length !== 48 || y.length !== 48) return false;
+
     const point = new Uint8Array(1 + x.length + y.length);
     point[0] = 0x04;
     point.set(x, 1);
     point.set(y, 1 + x.length);
 
-    outer: for (let i = 0; i + point.length <= leafDer.length; i++) {
-      for (let j = 0; j < point.length; j++) {
-        if (leafDer[i + j] !== point[j]) continue outer;
-      }
-      return true;
+    let spkiKey: Uint8Array;
+    try {
+      spkiKey = extractSpkiPublicKeyBytes(leafDer);
+    } catch {
+      return false;
     }
-    return false;
+
+    if (spkiKey.length !== point.length) return false;
+    let diff = 0;
+    for (let i = 0; i < point.length; i++) {
+      diff |= spkiKey[i] ^ point[i];
+    }
+    return diff === 0;
   }
 
   return async function verifyNrasToken(token: string): Promise<VerifiedNrasToken> {
@@ -439,7 +509,15 @@ export function createNrasTokenVerifier(options: NrasTokenVerifierOptions = {}):
       throw new Error(`NRAS token signature does not verify under key ${kid}`);
     }
 
-    const chainDer = (key.x5c ?? []).map((c) => base64UrlToBytes(c.replace(/\s+/g, '')));
+    if (key.x5c !== undefined && !Array.isArray(key.x5c)) {
+      throw new Error('NRAS signing key x5c field is not an array');
+    }
+    const chainDer = (key.x5c ?? []).map((c) => {
+      if (typeof c !== 'string') {
+        throw new Error('NRAS signing key x5c entry is not a string');
+      }
+      return base64UrlToBytes(c.replace(/\s+/g, ''));
+    });
     if (chainDer.length > 0) {
       if (!leafCarriesKey(chainDer[0], key)) {
         throw new Error('NRAS certificate chain does not carry the JWK public key');

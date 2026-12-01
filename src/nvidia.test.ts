@@ -121,6 +121,16 @@ describe('createNvidiaVerifier', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('rejects a non-object JSON payload before contacting NRAS', async () => {
+    const { impl, calls } = stubFetch(makeBundle());
+    for (const bad of ['null', '[]', '123', '"hello"']) {
+      await expect(createNvidiaVerifier({ fetchImpl: impl })(bad)).rejects.toThrow(
+        /must be a JSON object/
+      );
+    }
+    expect(calls).toHaveLength(0);
+  });
+
   it('surfaces an NRAS error status', async () => {
     const { impl } = stubFetch(null, { ok: false, status: 422, text: 'bad evidence' });
     await expect(createNvidiaVerifier({ fetchImpl: impl })(PAYLOAD)).rejects.toThrow(

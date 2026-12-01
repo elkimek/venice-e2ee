@@ -83,6 +83,15 @@ function toGpuClaims(claims: Record<string, unknown>): NvidiaGpuClaims {
   };
 }
 
+function setOwn<T>(target: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 /**
  * NRAS answers with a detached EAT bundle:
  *   [["JWT", "<overall token>"], { "GPU-0": "<token>", ... }]
@@ -104,7 +113,7 @@ function parseNrasResponse(body: unknown): { overall: string; perGpu: Record<str
     if (typeof token !== 'string') {
       throw new Error(`NRAS response carries an invalid token for GPU ${name}`);
     }
-    perGpu[name] = token;
+    setOwn(perGpu, name, token);
   }
   return { overall: head[1], perGpu };
 }
@@ -128,12 +137,17 @@ export function createNvidiaVerifier(options: NvidiaVerifierOptions = {}): GpuVe
     // `arch` is read for reporting only. The payload itself is forwarded
     // untouched; parsing it here must never change what gets submitted.
     let arch: string | null = null;
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(nvidiaPayload) as Record<string, unknown>;
-      arch = typeof parsed.arch === 'string' ? parsed.arch : null;
+      parsed = JSON.parse(nvidiaPayload);
     } catch {
       throw new Error('nvidia_payload is not valid JSON');
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('nvidia_payload must be a JSON object');
+    }
+    const payloadObj = parsed as Record<string, unknown>;
+    arch = typeof payloadObj.arch === 'string' ? payloadObj.arch : null;
 
     const response = await doFetch(nrasUrl, {
       method: 'POST',
@@ -158,7 +172,7 @@ export function createNvidiaVerifier(options: NvidiaVerifierOptions = {}): GpuVe
 
     const gpus: Record<string, NvidiaGpuClaims> = {};
     for (const [name, token] of Object.entries(perGpu)) {
-      gpus[name] = toGpuClaims(await readClaims(token));
+      setOwn(gpus, name, toGpuClaims(await readClaims(token)));
     }
 
     return {

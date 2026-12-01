@@ -20,8 +20,16 @@ export function generateKeypair() {
     const pubKeyHex = toHex(publicKey);
     return { privateKey, publicKey, pubKeyHex };
 }
+function normalizePublicKeyHex(hex) {
+    let clean = hex.trim();
+    if (clean.startsWith('0x') || clean.startsWith('0X'))
+        clean = clean.slice(2);
+    if (clean.length === 128)
+        clean = '04' + clean;
+    return clean;
+}
 export async function deriveAESKey(myPrivateKey, theirPublicKeyHex) {
-    const sharedPoint = getSharedSecret(myPrivateKey, fromHex(theirPublicKeyHex), false);
+    const sharedPoint = getSharedSecret(myPrivateKey, fromHex(normalizePublicKeyHex(theirPublicKeyHex)), false);
     const xCoord = sharedPoint.slice(1, 33); // 32-byte x-coordinate
     try {
         const hkdfKey = await crypto.subtle.importKey('raw', xCoord, 'HKDF', false, ['deriveKey']);
@@ -38,6 +46,9 @@ export async function deriveAESKey(myPrivateKey, theirPublicKeyHex) {
     }
 }
 export async function encryptMessage(aesKey, clientPubKeyBytes, plaintext) {
+    if (clientPubKeyBytes.length !== 65 || clientPubKeyBytes[0] !== 0x04) {
+        throw new Error('Client public key must be 65 uncompressed bytes starting with 0x04');
+    }
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, new TextEncoder().encode(plaintext));
     const out = new Uint8Array(65 + 12 + ct.byteLength);
@@ -55,7 +66,7 @@ export async function decryptChunk(clientPrivateKey, hexString, allowPlaintext =
     if (!hexString || /^\s+$/.test(hexString)) {
         return hexString;
     }
-    const encrypted = hexString.length >= 186 && /^[0-9a-f]+$/i.test(hexString);
+    const encrypted = hexString.length >= 186 && hexString.length % 2 === 0 && /^[0-9a-f]+$/i.test(hexString);
     if (!encrypted) {
         if (allowPlaintext)
             return hexString;

@@ -110,12 +110,29 @@ export function decodeSessionEvidence(session) {
     }
     return { bytes, report: report };
 }
-/** Host of a URL, or null when it will not parse. */
-function originHost(value) {
+/** Canonical HTTP(S) origin of a URL, or null when it will not parse. */
+function canonicalOrigin(value) {
     if (!value)
         return null;
     try {
-        return new URL(value).host.toLowerCase();
+        const parsed = new URL(value);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+            return null;
+        return parsed.origin.toLowerCase();
+    }
+    catch {
+        return null;
+    }
+}
+/** Hostname of an HTTP(S) URL, or null when it will not parse. */
+function originHostname(value) {
+    if (!value)
+        return null;
+    try {
+        const parsed = new URL(value);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+            return null;
+        return parsed.hostname.toLowerCase();
     }
     catch {
         return null;
@@ -145,11 +162,24 @@ export async function verifyAttestedSession(session, options) {
         upstreamNonceBound: upstream?.nonceBound ?? false,
         unknownClaims,
     });
+    if (!options || typeof options !== 'object' || !options.expectedSessionId) {
+        add('verification_context_present', false, 'expectedSessionId is required');
+        return done(null);
+    }
     if (!session || typeof session.session_id !== 'string' || !Array.isArray(session.channel_binding)) {
         add('session_well_formed', false, 'session record is missing session_id or channel_binding');
         return done(null);
     }
     add('session_well_formed', true);
+    add('api_version_supported', session.api_version === undefined || session.api_version === 'aci/1', session.api_version === undefined || session.api_version === 'aci/1'
+        ? undefined
+        : `unsupported api_version "${session.api_version}"`);
+    const refutedClaims = Object.entries(session?.claims ?? {})
+        .filter(([, claim]) => claim?.status === 'refuted')
+        .map(([name]) => name);
+    if (refutedClaims.length > 0) {
+        add('claims_not_refuted', false, `refuted claims: ${refutedClaims.join(', ')}`);
+    }
     let recomputed;
     try {
         recomputed = computeAttestedSessionId(session);
@@ -165,17 +195,24 @@ export async function verifyAttestedSession(session, options) {
         ? undefined
         : `record is ${session.session_id}, receipt named ${options.expectedSessionId}`);
     if (options.expectedOrigin) {
-        const matches = originHost(session.endpoint) === originHost(options.expectedOrigin);
+        const actualOrigin = canonicalOrigin(session.endpoint);
+        const expectedOrigin = canonicalOrigin(options.expectedOrigin);
+        const matches = actualOrigin !== null && expectedOrigin !== null && actualOrigin === expectedOrigin;
         add('endpoint_matches_receipt_origin', matches, matches
             ? undefined
             : `session endpoint ${session.endpoint ?? 'missing'}, receipt named ${options.expectedOrigin}`);
     }
     const now = options.now ?? (() => Math.floor(Date.now() / 1000));
-    if (typeof session.expires_at === 'number') {
-        // A retention deadline rather than a binding-validity one, so this is
-        // reported for context rather than treated as invalidating.
-        const live = now() <= session.expires_at + (options.clockSkewSeconds ?? 60);
-        add('session_within_retention', live, live ? undefined : 'session record is past its retention deadline');
+    if (session.expires_at !== undefined) {
+        // Failing this check makes `verified` false when a session record has aged
+        // past its retention deadline.
+        const validExpiry = typeof session.expires_at === 'number' && Number.isFinite(session.expires_at);
+        const live = validExpiry && now() <= session.expires_at + (options.clockSkewSeconds ?? 60);
+        add('session_within_retention', live, live
+            ? undefined
+            : validExpiry
+                ? 'session record is past its retention deadline'
+                : 'session expires_at is not a finite number');
     }
     if (options.skipEvidence)
         return done(null);
@@ -230,8 +267,20 @@ export async function verifyAttestedSession(session, options) {
         add('channel_binding_in_attested_keyset', false, 'upstream keyset publishes no TLS keys');
     }
     else {
-        const unmatched = bindings.filter((binding) => !tlsKeys.some((key) => key.spki_sha256?.toLowerCase() === binding.spki_sha256?.toLowerCase() &&
-            (originHost(binding.origin) === null || key.domain?.toLowerCase() === originHost(binding.origin))));
+        const unmatched = bindings.filter((binding) => {
+            if (typeof binding.spki_sha256 !== 'string' || binding.spki_sha256.length === 0) {
+                return true;
+            }
+            const bindingHost = binding.origin !== undefined ? originHostname(binding.origin) : null;
+            if (binding.origin !== undefined && bindingHost === null) {
+                return true;
+            }
+            const targetSpki = binding.spki_sha256.toLowerCase();
+            return !tlsKeys.some((key) => typeof key.spki_sha256 === 'string' &&
+                key.spki_sha256.toLowerCase() === targetSpki &&
+                (bindingHost === null ||
+                    (typeof key.domain === 'string' && key.domain.toLowerCase() === bindingHost)));
+        });
         add('channel_binding_in_attested_keyset', unmatched.length === 0, unmatched.length === 0
             ? undefined
             : `no attested TLS key for ${unmatched.map((b) => `${b.origin ?? '?'}/${b.spki_sha256 ?? '?'}`).join(', ')}`);

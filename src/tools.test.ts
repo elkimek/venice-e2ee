@@ -134,6 +134,12 @@ describe('flattenMessageContent', () => {
       flattenMessageContent([{ type: 'image_url', image_url: { url: 'http://x/y.png' } }])
     ).toThrow(/text only/);
   });
+
+  it('throws on plain non-array objects instead of stringifying to [object Object]', () => {
+    expect(() =>
+      flattenMessageContent({ type: 'text', text: 'oops' } as unknown as string)
+    ).toThrow(/Unsupported message content object/);
+  });
 });
 
 describe('renderToolMessages with multipart content', () => {
@@ -744,6 +750,159 @@ describe('untagged tool calls', () => {
       { tools: [weatherTool] }
     );
     expect(toolCalls).toHaveLength(1);
+  });
+
+  it('recovers a bare JSON call wrapped in a plain markdown fence without a language tag', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '```\n{"name": "get_weather", "arguments": {"city": "Vienna"}}\n```',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0].function.name).toBe('get_weather');
+    expect(content).toBe('');
+  });
+
+  it('recovers a fenced call whose JSON string arguments contain triple backticks', () => {
+    const writeTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'write',
+        parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      },
+    };
+    const { content, toolCalls } = parseToolCalls(
+      '```json\n{"name":"write","arguments":{"text":"```\\ncode\\n```"}}\n```',
+      { tools: [writeTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ text: '```\ncode\n```' });
+    expect(content).toBe('');
+  });
+
+  it('recovers a fenced call even when the model omits the closing fence', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '```json\n{"name": "get_weather", "arguments": {"city": "Vienna"}}',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ city: 'Vienna' });
+    expect(content).toBe('');
+  });
+
+  it('consumes a closing fence split across stream chunks after a fenced call', () => {
+    const parser = new ToolCallStreamParser({ tools: [weatherTool] });
+    const a = parser.push('```json\n{"name":"get_weather","arguments":{"city":"Vienna"}}\n`');
+    expect(a.content).toBe('');
+    expect(a.toolCalls).toHaveLength(0);
+    const b = parser.push('`` trailing');
+    const c = parser.flush();
+    expect([...b.toolCalls, ...c.toolCalls]).toHaveLength(1);
+    expect(b.content + c.content).toBe(' trailing');
+  });
+
+  it('handles thousands of consecutive unbalanced-quote blocks without overflowing the stack', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    // Backslash + quote keeps findTagOutsideJsonString inside a string across
+    // every subsequent block, exercising flush() recovery 3,000 times in a row.
+    const unit = '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>\\"/a</arg_value></tool_call>';
+    const repeated = unit.repeat(3_000);
+    const { content, toolCalls } = parseToolCalls(repeated, { tools: [readTool] });
+    expect(toolCalls).toHaveLength(3_000);
+    expect(content).toBe('');
+  });
+
+  it('preserves chained opening-tag calls in plainMode after multiple unbalanced-quote blocks', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    const unbalanced = '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>\\"/u</arg_value></tool_call>';
+    const chained =
+      '<tool_call>{"name":"read","arguments":{"filePath":"/a"}}' +
+      '<tool_call>{"name":"read","arguments":{"filePath":"/b"}} trailing </tool_call>';
+    const { content, toolCalls } = parseToolCalls(unbalanced + unbalanced + chained, {
+      tools: [readTool],
+    });
+    expect(toolCalls).toHaveLength(4);
+    expect(toolCalls.map((c) => JSON.parse(c.function.arguments).filePath)).toEqual([
+      '\\"/u',
+      '\\"/u',
+      '/a',
+      '/b',
+    ]);
+    expect(content).toBe('');
+  });
+
+  it('recovers an unterminated JSON call containing literal opening or closing tags in arguments', () => {
+    const grepTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'grep',
+        parameters: { type: 'object', properties: { pattern: { type: 'string' } } },
+      },
+    };
+    const withOpen = parseToolCalls(
+      '<tool_call>{"name":"grep","arguments":{"pattern":"<tool_call>"}}',
+      { tools: [grepTool] }
+    );
+    expect(withOpen.toolCalls).toHaveLength(1);
+    expect(JSON.parse(withOpen.toolCalls[0].function.arguments)).toEqual({ pattern: '<tool_call>' });
+    expect(withOpen.content).toBe('');
+
+    const withClose = parseToolCalls(
+      '<tool_call>{"name":"grep","arguments":{"pattern":"</tool_call>"}}',
+      { tools: [grepTool] }
+    );
+    expect(withClose.toolCalls).toHaveLength(1);
+    expect(JSON.parse(withClose.toolCalls[0].function.arguments)).toEqual({
+      pattern: '</tool_call>',
+    });
+    expect(withClose.content).toBe('');
+  });
+
+  it('streams non-JSON fenced code blocks immediately instead of buffering', () => {
+    const parser = new ToolCallStreamParser({ tools: [weatherTool] });
+    const first = parser.push('```python\nprint("hi")\n');
+    expect(first.content).toBe('```python\nprint("hi")\n');
+    expect(first.toolCalls).toHaveLength(0);
+  });
+
+  it('preserves trailing prose after an untagged JSON tool call', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '{"name": "get_weather", "arguments": {"city": "Vienna"}} Checking now.',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(content).toBe(' Checking now.');
+  });
+
+  it('preserves trailing prose and subsequent calls after an unbalanced-quote block on flush', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    const { content, toolCalls } = parseToolCalls(
+      '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>"/etc/hosts</arg_value></tool_call>' +
+        ' next ' +
+        '<tool_call>{"name":"read","arguments":{"filePath":"/etc/passwd"}}</tool_call>',
+      { tools: [readTool] }
+    );
+    expect(toolCalls).toHaveLength(2);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ filePath: '/etc/hosts' });
+    expect(JSON.parse(toolCalls[1].function.arguments)).toEqual({ filePath: '/etc/passwd' });
+    expect(content).toBe(' next ');
   });
 
   it('leaves a JSON answer alone when it names no declared tool', () => {

@@ -90,7 +90,7 @@ export interface AttestationVerificationOptions {
  */
 export declare function deriveEthAddress(pubKeyHex: string): Uint8Array;
 /**
- * Parse a TDX quote and extract fields needed for verification.
+ * Parse a TDX quote (v4 or v5) and extract fields needed for verification.
  *
  * Exported for the ACI report profile in `./aci.js`, which reads the same
  * REPORTDATA and measurements out of the same quote layout but checks a

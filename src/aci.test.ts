@@ -226,6 +226,28 @@ describe('verifyAciAttestation', () => {
 
     expect(failed(result)).toContain('measurements_allowed');
   });
+
+  it('reports invalid stale_after and fails closed on undefined measurements without throwing', async () => {
+    const report = await buildReport();
+    report.attestation!.freshness = { stale_after: 'not-a-number' as unknown as number };
+
+    const result = await verifyAciAttestation(report, NONCE, {
+      dcapVerifier: okDcap,
+      expectedMeasurements: { mrTd: '0'.repeat(96), rtMr0: undefined },
+    });
+
+    expect(result.verified).toBe(false);
+    expect(result.anchor).toBeNull();
+    expect(failed(result)).toContain('report_fresh');
+    expect(failed(result)).toContain('measurements_allowed');
+  });
+
+  it('rejects an empty nonce instead of binding to zero-entropy input', async () => {
+    const report = await buildReport({ nonce: '' });
+    const result = await verifyAciAttestation(report, '', { dcapVerifier: okDcap });
+    expect(result.verified).toBe(false);
+    expect(failed(result)).toContain('report_data_binds_keyset_and_nonce');
+  });
 });
 
 describe('verifyRelayedAciAttestation', () => {

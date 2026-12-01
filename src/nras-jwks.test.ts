@@ -49,6 +49,56 @@ describe('certificateValidity', () => {
   it('refuses something that is not a certificate', () => {
     expect(() => certificateValidity(new TextEncoder().encode('nope nope nope'))).toThrow();
   });
+
+  it('refuses trailing bytes after the outer DER SEQUENCE', () => {
+    const der = Uint8Array.from(atob(REAL_NVIDIA_CERT_B64), (c) => c.charCodeAt(0));
+    const withTrailing = new Uint8Array(der.length + 1);
+    withTrailing.set(der);
+    withTrailing[der.length] = 0x00;
+    expect(() => certificateValidity(withTrailing)).toThrow(/trailing bytes/);
+  });
+
+  it('refuses malformed, non-UTC, or calendar-overflow ASN.1 timestamps', () => {
+    const tlv = (tag: number, content: Uint8Array) =>
+      new Uint8Array([tag, content.length, ...content]);
+    const cat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let at = 0;
+      for (const p of parts) {
+        out.set(p, at);
+        at += p.length;
+      }
+      return out;
+    };
+    const wrapValidity = (notBefore: Uint8Array, notAfter: Uint8Array) =>
+      tlv(
+        0x30,
+        tlv(
+          0x30,
+          cat(
+            tlv(0x02, new Uint8Array([1])),
+            tlv(0x30, new Uint8Array()),
+            tlv(0x30, new Uint8Array()),
+            tlv(0x30, cat(notBefore, notAfter))
+          )
+        )
+      );
+    const enc = new TextEncoder();
+    const good = tlv(0x17, enc.encode('260804094105Z'));
+
+    // Non-UTC timezone offset
+    expect(() =>
+      certificateValidity(wrapValidity(tlv(0x17, enc.encode('260804094105+0500')), good))
+    ).toThrow(/valid UTCTime/);
+    // Invalid calendar day (Feb 30)
+    expect(() =>
+      certificateValidity(wrapValidity(tlv(0x17, enc.encode('260230094105Z')), good))
+    ).toThrow(/parsable time/);
+    // Truncated time without seconds/Z
+    expect(() =>
+      certificateValidity(wrapValidity(tlv(0x17, enc.encode('2608040941')), good))
+    ).toThrow(/valid UTCTime/);
+  });
 });
 
 // These tests sign with a real P-384 key and verify through Web Crypto, so the
@@ -443,7 +493,13 @@ describe('createNrasTokenVerifier', () => {
           tlv(0x30, new Uint8Array()), // issuer
           tlv(0x30, cat(utcTime(opts.notBefore), utcTime(opts.notAfter))),
           tlv(0x30, new Uint8Array()), // subject
-          tlv(0x03, cat(new Uint8Array([0x00]), point)) // SPKI bit string
+          tlv(
+            0x30,
+            cat(
+              tlv(0x30, new Uint8Array()), // AlgorithmIdentifier
+              tlv(0x03, cat(new Uint8Array([0x00]), point)) // subjectPublicKey BIT STRING
+            )
+          ) // SubjectPublicKeyInfo
         )
       );
       return tlv(0x30, tbs);
@@ -524,7 +580,7 @@ describe('createNrasTokenVerifier', () => {
         new Uint8Array(await crypto.subtle.digest('SHA-256', unrelated.buffer as ArrayBuffer)),
         (b) => b.toString(16).padStart(2, '0')
       ).join('');
-      (body.keys[0] as { x5c: string[] }).x5c.push(unrelatedB64);
+      (body.keys[0] as unknown as { x5c: string[] }).x5c.push(unrelatedB64);
 
       const { verify } = await verifierWith(body, {
         pinnedLeafCertSha256: [unrelatedDigest],
@@ -549,6 +605,58 @@ describe('createNrasTokenVerifier', () => {
       const junk = btoa('not a certificate carrying that point');
       const { verify } = await verifierWith(await jwksBody({ x5c: [junk] }));
       await expect(verify(await makeToken())).rejects.toThrow(/does not carry the JWK public key/);
+    });
+
+    it('rejects a leaf carrying the JWK point only outside SubjectPublicKeyInfo', async () => {
+      const jwk = await jwkFor(KEY_PAIR);
+      const otherJwk = await jwkFor(OTHER_PAIR);
+      const realPoint = cat(
+        new Uint8Array([0x04]),
+        base64UrlToBytes(jwk.x),
+        base64UrlToBytes(jwk.y)
+      );
+      const otherPoint = cat(
+        new Uint8Array([0x04]),
+        base64UrlToBytes(otherJwk.x),
+        base64UrlToBytes(otherJwk.y)
+      );
+      // Put realPoint in subject bytes, but otherPoint in SubjectPublicKeyInfo.
+      const tbs = tlv(
+        0x30,
+        cat(
+          tlv(0xa0, tlv(0x02, new Uint8Array([2]))),
+          tlv(0x02, new Uint8Array([1])),
+          tlv(0x30, new Uint8Array()),
+          tlv(0x30, new Uint8Array()),
+          tlv(0x30, cat(utcTime(NOW_MS - 3600_000), utcTime(NOW_MS + 3600_000))),
+          tlv(0x30, realPoint), // smuggled into subject
+          tlv(
+            0x30,
+            cat(tlv(0x30, new Uint8Array()), tlv(0x03, cat(new Uint8Array([0x00]), otherPoint)))
+          )
+        )
+      );
+      const der = tlv(0x30, tbs);
+      const b64 = btoa(Array.from(der, (b) => String.fromCharCode(b)).join(''));
+      const { verify } = await verifierWith(await jwksBody({ x5c: [b64] }));
+      await expect(verify(await makeToken())).rejects.toThrow(/does not carry the JWK public key/);
+    });
+
+    it('refreshes cleanly when cacheTtlMs is shorter than the unknown-kid throttle window', async () => {
+      const { impl, calls } = movingFetch([await jwksBody()]);
+      let clock = NOW_MS;
+      const verify = createNrasTokenVerifier({
+        fetchImpl: impl,
+        cacheTtlMs: 10_000,
+        now: () => clock,
+      });
+
+      await expect(verify(await makeToken())).resolves.toBeDefined();
+      expect(calls).toHaveLength(1);
+
+      clock += 11_000; // past 10s TTL, still inside 30s unknown-kid throttle
+      await expect(verify(await makeToken())).resolves.toBeDefined();
+      expect(calls).toHaveLength(2);
     });
   });
 });

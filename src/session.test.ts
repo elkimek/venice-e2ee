@@ -330,6 +330,56 @@ describe('verifyAttestedSession', () => {
     expect(result.verified).toBe(false);
     expect(failed(result)).toContain('session_well_formed');
   });
+
+  it('fails endpoint_matches_receipt_origin when endpoint is missing and expectedOrigin is unparseable', async () => {
+    const session = await buildSession();
+    delete session.endpoint;
+    session.session_id = computeAttestedSessionId(session);
+
+    const result = await verifyAttestedSession(session, {
+      expectedSessionId: session.session_id,
+      expectedOrigin: 'not-a-url',
+      skipEvidence: true,
+    });
+    expect(result.verified).toBe(false);
+    expect(failed(result)).toContain('endpoint_matches_receipt_origin');
+  });
+
+  it('rejects http vs https scheme mismatch on expectedOrigin', async () => {
+    const session = await buildSession({ endpoint: 'http://glm-5-2.aus1-router.phala.com' });
+    const result = await verifyAttestedSession(session, {
+      expectedSessionId: session.session_id,
+      expectedOrigin: ORIGIN,
+      skipEvidence: true,
+    });
+    expect(result.verified).toBe(false);
+    expect(failed(result)).toContain('endpoint_matches_receipt_origin');
+  });
+
+  it('flags refuted claims and unsupported api_version', async () => {
+    const session = await buildSession();
+    session.api_version = 'aci/2';
+    session.claims = {
+      ...session.claims,
+      tee_attested: { status: 'refuted', reason: 'quote invalid' },
+    };
+    session.session_id = computeAttestedSessionId(session);
+
+    const result = await verifyAttestedSession(session, {
+      expectedSessionId: session.session_id,
+      skipEvidence: true,
+    });
+    expect(result.verified).toBe(false);
+    expect(failed(result)).toContain('api_version_supported');
+    expect(failed(result)).toContain('claims_not_refuted');
+  });
+
+  it('fails closed when options are omitted by an untyped caller', async () => {
+    const session = await buildSession();
+    const result = await verifyAttestedSession(session, undefined as never);
+    expect(result.verified).toBe(false);
+    expect(failed(result)).toContain('verification_context_present');
+  });
 });
 
 describe('decodeSessionEvidence', () => {
