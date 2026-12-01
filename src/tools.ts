@@ -1086,20 +1086,23 @@ export class ToolCallStreamParser {
             toolCalls.push(...jsonCalls);
             this.calls.push(...jsonCalls);
 
-            let ws = leadingJson.end;
-            while (ws < this.buffer.length && /\s/.test(this.buffer[ws])) ws++;
-            let after = leadingJson.end;
+            // Match push() semantics: anything between the JSON payload and
+            // its closing tag (or next chained opening tag) is stray text inside
+            // the tool-call block and must not leak closing tags into content.
+            const closeAfter = this.buffer.indexOf(this.openTag.close, leadingJson.end);
+            const openAfter = findFirst(this.buffer, (tag) =>
+              this.buffer.indexOf(tag.open, leadingJson.end)
+            );
+            const nextOpenIdx = openAfter ? openAfter.index : -1;
+            let after: number;
             let nextOpenTag: TagPair | null = null;
-            if (this.buffer.startsWith(this.openTag.close, ws)) {
-              after = ws + this.openTag.close.length;
+            if (closeAfter !== -1 && (nextOpenIdx === -1 || closeAfter <= nextOpenIdx)) {
+              after = closeAfter + this.openTag.close.length;
+            } else if (nextOpenIdx !== -1) {
+              after = nextOpenIdx + openAfter!.tag.open.length;
+              nextOpenTag = openAfter!.tag;
             } else {
-              const chained = findFirst(this.buffer, (tag) =>
-                this.buffer.startsWith(tag.open, ws) ? ws : -1
-              );
-              if (chained) {
-                after = ws + chained.tag.open.length;
-                nextOpenTag = chained.tag;
-              }
+              after = this.buffer.length;
             }
 
             if (plainMode) {

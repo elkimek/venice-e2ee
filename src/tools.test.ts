@@ -828,7 +828,7 @@ describe('untagged tool calls', () => {
     const unbalanced = '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>\\"/u</arg_value></tool_call>';
     const chained =
       '<tool_call>{"name":"read","arguments":{"filePath":"/a"}}' +
-      '<tool_call>{"name":"read","arguments":{"filePath":"/b"}}</tool_call>';
+      '<tool_call>{"name":"read","arguments":{"filePath":"/b"}} trailing </tool_call>';
     const { content, toolCalls } = parseToolCalls(unbalanced + unbalanced + chained, {
       tools: [readTool],
     });
