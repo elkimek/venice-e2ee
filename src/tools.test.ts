@@ -817,6 +817,31 @@ describe('untagged tool calls', () => {
     expect(content).toBe('');
   });
 
+  it('preserves chained opening-tag calls in plainMode after multiple unbalanced-quote blocks', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    const unbalanced = '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>\\"/u</arg_value></tool_call>';
+    const chained =
+      '<tool_call>{"name":"read","arguments":{"filePath":"/a"}}' +
+      '<tool_call>{"name":"read","arguments":{"filePath":"/b"}}</tool_call>';
+    const { content, toolCalls } = parseToolCalls(unbalanced + unbalanced + chained, {
+      tools: [readTool],
+    });
+    expect(toolCalls).toHaveLength(4);
+    expect(toolCalls.map((c) => JSON.parse(c.function.arguments).filePath)).toEqual([
+      '\\"/u',
+      '\\"/u',
+      '/a',
+      '/b',
+    ]);
+    expect(content).toBe('');
+  });
+
   it('streams non-JSON fenced code blocks immediately instead of buffering', () => {
     const parser = new ToolCallStreamParser({ tools: [weatherTool] });
     const first = parser.push('```python\nprint("hi")\n');

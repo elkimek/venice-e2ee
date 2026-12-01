@@ -1046,24 +1046,35 @@ export class ToolCallStreamParser {
         // The block never closed as far as the string-aware scan could tell, but
         // that scan is defeated by an unbalanced quote in a non-JSON body — GLM's
         // `<arg_value>"/etc/hosts</arg_value>` for instance. Nothing more is
-        // coming, so trust a plain text match for the terminator now.
+        // coming, so trust a plain text match for either the closing tag or a
+        // chained opening tag separator.
         const plainClose = this.buffer.indexOf(this.openTag.close, cursor);
-        const block =
-          plainClose !== -1 ? this.buffer.slice(cursor, plainClose) : this.buffer.slice(cursor);
+        const chainedOpen = findFirst(this.buffer, (tag) => this.buffer.indexOf(tag.open, cursor));
+        const nextOpen = chainedOpen ? chainedOpen.index : -1;
+        const closesFirst = plainClose !== -1 && (nextOpen === -1 || plainClose <= nextOpen);
+        const hasTerminator = closesFirst || nextOpen !== -1;
+        const end = closesFirst ? plainClose : nextOpen;
+        const block = hasTerminator
+          ? this.buffer.slice(cursor, end)
+          : this.buffer.slice(cursor);
 
         const calls = this.parseBlocks(block);
         if (calls.length > 0) {
           toolCalls.push(...calls);
           this.calls.push(...calls);
-          if (plainClose !== -1) {
-            const afterClose = plainClose + this.openTag.close.length;
+          if (hasTerminator) {
             if (plainMode) {
-              this.openTag = null;
-              cursor = afterClose;
+              if (closesFirst) {
+                cursor = plainClose + this.openTag.close.length;
+                this.openTag = null;
+              } else {
+                cursor = nextOpen + chainedOpen!.tag.open.length;
+                this.openTag = chainedOpen!.tag;
+              }
               const gatedHead = this.gate('', true, false);
               content += gatedHead.content;
               toolCalls.push(...gatedHead.toolCalls);
-              if (cursor < this.buffer.length) continue;
+              if (cursor < this.buffer.length || this.openTag) continue;
               this.buffer = '';
               cursor = 0;
               const gatedEnd = this.gate('', false, true);
@@ -1071,20 +1082,25 @@ export class ToolCallStreamParser {
               toolCalls.push(...gatedEnd.toolCalls);
               break;
             }
-            remainder = this.buffer.slice(afterClose);
+            remainder = closesFirst
+              ? this.buffer.slice(plainClose + this.openTag.close.length)
+              : this.buffer.slice(nextOpen);
           }
-        } else if (plainMode && plainClose !== -1) {
-          const afterClose = plainClose + this.openTag.close.length;
-          const gatedRaw = this.gate(
-            this.openTag.open + block + this.openTag.close,
-            false,
-            afterClose >= this.buffer.length
-          );
+        } else if (plainMode && hasTerminator) {
+          const surfaced =
+            this.openTag.open + block + (closesFirst ? this.openTag.close : '');
+          if (closesFirst) {
+            cursor = plainClose + this.openTag.close.length;
+            this.openTag = null;
+          } else {
+            cursor = nextOpen + chainedOpen!.tag.open.length;
+            this.openTag = chainedOpen!.tag;
+          }
+          const doneAfter = cursor >= this.buffer.length && !this.openTag;
+          const gatedRaw = this.gate(surfaced, false, doneAfter);
           content += gatedRaw.content;
           toolCalls.push(...gatedRaw.toolCalls);
-          this.openTag = null;
-          cursor = afterClose;
-          if (cursor < this.buffer.length) continue;
+          if (!doneAfter) continue;
           this.buffer = '';
           cursor = 0;
           break;
