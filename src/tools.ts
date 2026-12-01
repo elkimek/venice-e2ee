@@ -346,9 +346,12 @@ function findTagOutsideJsonString(text: string, tag: string): number {
  * Locate the first balanced JSON object or array in `text`, ignoring brackets
  * inside strings. Returns both the slice and its `[start, end)` bounds.
  */
-function firstJsonValueSpan(text: string): { value: string; start: number; end: number } | null {
-  const objectAt = text.indexOf('{');
-  const arrayAt = text.indexOf('[');
+function firstJsonValueSpan(
+  text: string,
+  fromIndex = 0
+): { value: string; start: number; end: number } | null {
+  const objectAt = text.indexOf('{', fromIndex);
+  const arrayAt = text.indexOf('[', fromIndex);
   const start =
     objectAt === -1 ? arrayAt : arrayAt === -1 ? objectAt : Math.min(objectAt, arrayAt);
   if (start === -1) return null;
@@ -374,6 +377,36 @@ function firstJsonValueSpan(text: string): { value: string; start: number; end: 
     }
   }
   return null;
+}
+
+/**
+ * If `text` at `from` starts with a complete JSON object or array (optionally
+ * wrapped in a markdown fence), return its slice and the index right after it
+ * (including any immediate closing fence).
+ */
+function jsonSpanAtStart(
+  text: string,
+  from: number
+): { value: string; end: number } | null {
+  let pos = from;
+  while (pos < text.length && /\s/.test(text[pos])) pos++;
+  let fenced = false;
+  if (text.startsWith('```', pos)) {
+    fenced = true;
+    pos += 3;
+    if (text.slice(pos, pos + 4).toLowerCase() === 'json') pos += 4;
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+  }
+  if (pos >= text.length || (text[pos] !== '{' && text[pos] !== '[')) return null;
+  const span = firstJsonValueSpan(text, pos);
+  if (!span || span.start !== pos) return null;
+  let end = span.end;
+  if (fenced) {
+    let ws = end;
+    while (ws < text.length && /\s/.test(text[ws])) ws++;
+    if (text.startsWith('```', ws)) end = ws + 3;
+  }
+  return { value: span.value, end };
 }
 
 /**
@@ -1043,6 +1076,70 @@ export class ToolCallStreamParser {
       }
 
       if (this.openTag) {
+        // First check if a complete JSON value sits right at `cursor`, so
+        // literal `<tool_call>` / `</tool_call>` text inside JSON strings is
+        // never split by plain-tag recovery (e.g. omitted closing tag or plainMode).
+        const leadingJson = jsonSpanAtStart(this.buffer, cursor);
+        if (leadingJson) {
+          const jsonCalls = this.parseBlocks(leadingJson.value);
+          if (jsonCalls.length > 0) {
+            toolCalls.push(...jsonCalls);
+            this.calls.push(...jsonCalls);
+
+            let ws = leadingJson.end;
+            while (ws < this.buffer.length && /\s/.test(this.buffer[ws])) ws++;
+            let after = leadingJson.end;
+            let nextOpenTag: TagPair | null = null;
+            if (this.buffer.startsWith(this.openTag.close, ws)) {
+              after = ws + this.openTag.close.length;
+            } else {
+              const chained = findFirst(this.buffer, (tag) =>
+                this.buffer.startsWith(tag.open, ws) ? ws : -1
+              );
+              if (chained) {
+                after = ws + chained.tag.open.length;
+                nextOpenTag = chained.tag;
+              }
+            }
+
+            if (plainMode) {
+              cursor = after;
+              this.openTag = nextOpenTag;
+              const gatedHead = this.gate('', true, false);
+              content += gatedHead.content;
+              toolCalls.push(...gatedHead.toolCalls);
+              if (cursor < this.buffer.length || this.openTag) continue;
+              this.buffer = '';
+              cursor = 0;
+              const gatedEnd = this.gate('', false, true);
+              content += gatedEnd.content;
+              toolCalls.push(...gatedEnd.toolCalls);
+              break;
+            }
+
+            remainder = nextOpenTag
+              ? nextOpenTag.open + this.buffer.slice(after)
+              : this.buffer.slice(after);
+            this.buffer = '';
+            this.openTag = null;
+            cursor = 0;
+            if (remainder) {
+              const gatedHead = this.gate('', true, false);
+              content += gatedHead.content;
+              toolCalls.push(...gatedHead.toolCalls);
+              const pushedTail = this.push(remainder);
+              content += pushedTail.content;
+              toolCalls.push(...pushedTail.toolCalls);
+              if (this.openTag) plainMode = true;
+              continue;
+            }
+            const gatedEnd = this.gate('', true, true);
+            content += gatedEnd.content;
+            toolCalls.push(...gatedEnd.toolCalls);
+            break;
+          }
+        }
+
         // The block never closed as far as the string-aware scan could tell, but
         // that scan is defeated by an unbalanced quote in a non-JSON body — GLM's
         // `<arg_value>"/etc/hosts</arg_value>` for instance. Nothing more is

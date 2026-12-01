@@ -921,9 +921,9 @@ function findTagOutsideJsonString(text, tag) {
   }
   return -1;
 }
-function firstJsonValueSpan(text) {
-  const objectAt = text.indexOf("{");
-  const arrayAt = text.indexOf("[");
+function firstJsonValueSpan(text, fromIndex = 0) {
+  const objectAt = text.indexOf("{", fromIndex);
+  const arrayAt = text.indexOf("[", fromIndex);
   const start = objectAt === -1 ? arrayAt : arrayAt === -1 ? objectAt : Math.min(objectAt, arrayAt);
   if (start === -1) return null;
   const openCh = text[start];
@@ -946,6 +946,27 @@ function firstJsonValueSpan(text) {
     }
   }
   return null;
+}
+function jsonSpanAtStart(text, from) {
+  let pos = from;
+  while (pos < text.length && /\s/.test(text[pos])) pos++;
+  let fenced = false;
+  if (text.startsWith("```", pos)) {
+    fenced = true;
+    pos += 3;
+    if (text.slice(pos, pos + 4).toLowerCase() === "json") pos += 4;
+    while (pos < text.length && /\s/.test(text[pos])) pos++;
+  }
+  if (pos >= text.length || text[pos] !== "{" && text[pos] !== "[") return null;
+  const span = firstJsonValueSpan(text, pos);
+  if (!span || span.start !== pos) return null;
+  let end = span.end;
+  if (fenced) {
+    let ws = end;
+    while (ws < text.length && /\s/.test(text[ws])) ws++;
+    if (text.startsWith("```", ws)) end = ws + 3;
+  }
+  return { value: span.value, end };
 }
 function firstJsonValue(text) {
   return firstJsonValueSpan(text)?.value ?? null;
@@ -1343,6 +1364,62 @@ var ToolCallStreamParser = class {
         cursor = opened.index + opened.tag.open.length;
       }
       if (this.openTag) {
+        const leadingJson = jsonSpanAtStart(this.buffer, cursor);
+        if (leadingJson) {
+          const jsonCalls = this.parseBlocks(leadingJson.value);
+          if (jsonCalls.length > 0) {
+            toolCalls.push(...jsonCalls);
+            this.calls.push(...jsonCalls);
+            let ws = leadingJson.end;
+            while (ws < this.buffer.length && /\s/.test(this.buffer[ws])) ws++;
+            let after = leadingJson.end;
+            let nextOpenTag = null;
+            if (this.buffer.startsWith(this.openTag.close, ws)) {
+              after = ws + this.openTag.close.length;
+            } else {
+              const chained = findFirst(
+                this.buffer,
+                (tag) => this.buffer.startsWith(tag.open, ws) ? ws : -1
+              );
+              if (chained) {
+                after = ws + chained.tag.open.length;
+                nextOpenTag = chained.tag;
+              }
+            }
+            if (plainMode) {
+              cursor = after;
+              this.openTag = nextOpenTag;
+              const gatedHead = this.gate("", true, false);
+              content += gatedHead.content;
+              toolCalls.push(...gatedHead.toolCalls);
+              if (cursor < this.buffer.length || this.openTag) continue;
+              this.buffer = "";
+              cursor = 0;
+              const gatedEnd2 = this.gate("", false, true);
+              content += gatedEnd2.content;
+              toolCalls.push(...gatedEnd2.toolCalls);
+              break;
+            }
+            remainder = nextOpenTag ? nextOpenTag.open + this.buffer.slice(after) : this.buffer.slice(after);
+            this.buffer = "";
+            this.openTag = null;
+            cursor = 0;
+            if (remainder) {
+              const gatedHead = this.gate("", true, false);
+              content += gatedHead.content;
+              toolCalls.push(...gatedHead.toolCalls);
+              const pushedTail = this.push(remainder);
+              content += pushedTail.content;
+              toolCalls.push(...pushedTail.toolCalls);
+              if (this.openTag) plainMode = true;
+              continue;
+            }
+            const gatedEnd = this.gate("", true, true);
+            content += gatedEnd.content;
+            toolCalls.push(...gatedEnd.toolCalls);
+            break;
+          }
+        }
         const plainClose = this.buffer.indexOf(this.openTag.close, cursor);
         const chainedOpen = findFirst(this.buffer, (tag) => this.buffer.indexOf(tag.open, cursor));
         const nextOpen = chainedOpen ? chainedOpen.index : -1;

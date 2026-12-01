@@ -842,6 +842,33 @@ describe('untagged tool calls', () => {
     expect(content).toBe('');
   });
 
+  it('recovers an unterminated JSON call containing literal opening or closing tags in arguments', () => {
+    const grepTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'grep',
+        parameters: { type: 'object', properties: { pattern: { type: 'string' } } },
+      },
+    };
+    const withOpen = parseToolCalls(
+      '<tool_call>{"name":"grep","arguments":{"pattern":"<tool_call>"}}',
+      { tools: [grepTool] }
+    );
+    expect(withOpen.toolCalls).toHaveLength(1);
+    expect(JSON.parse(withOpen.toolCalls[0].function.arguments)).toEqual({ pattern: '<tool_call>' });
+    expect(withOpen.content).toBe('');
+
+    const withClose = parseToolCalls(
+      '<tool_call>{"name":"grep","arguments":{"pattern":"</tool_call>"}}',
+      { tools: [grepTool] }
+    );
+    expect(withClose.toolCalls).toHaveLength(1);
+    expect(JSON.parse(withClose.toolCalls[0].function.arguments)).toEqual({
+      pattern: '</tool_call>',
+    });
+    expect(withClose.content).toBe('');
+  });
+
   it('streams non-JSON fenced code blocks immediately instead of buffering', () => {
     const parser = new ToolCallStreamParser({ tools: [weatherTool] });
     const first = parser.push('```python\nprint("hi")\n');
