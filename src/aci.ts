@@ -486,11 +486,9 @@ async function runAciChecks(
   }
 
   if (expectedMeasurements && measurements) {
-    const entries = (
-      Object.entries(expectedMeasurements) as Array<
-        [keyof TdxMeasurements, string | string[] | undefined]
-      >
-    ).filter(([, allowed]) => allowed !== undefined);
+    const entries = Object.entries(expectedMeasurements) as Array<
+      [keyof TdxMeasurements, string | string[] | undefined]
+    >;
     if (entries.length === 0) {
       add('measurements_allowed', false, 'expected measurement policy is empty');
     } else {
@@ -499,7 +497,7 @@ async function runAciChecks(
         .filter(([name, allowed]) => {
           const rawValues = Array.isArray(allowed) ? allowed : [allowed];
           const values = rawValues
-            .filter((v): v is string => typeof v === 'string')
+            .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
             .map(normalize);
           const actualValue = Object.hasOwn(measurements!, name) ? measurements![name] : undefined;
           return !actualValue || values.length === 0 || !values.includes(normalize(actualValue));

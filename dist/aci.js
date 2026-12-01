@@ -281,7 +281,7 @@ async function runAciChecks(report, nonce, options = {}) {
         add('dcap_verified', false, 'no dcapVerifier supplied — the anchor would rest on an unverified quote');
     }
     if (expectedMeasurements && measurements) {
-        const entries = Object.entries(expectedMeasurements).filter(([, allowed]) => allowed !== undefined);
+        const entries = Object.entries(expectedMeasurements);
         if (entries.length === 0) {
             add('measurements_allowed', false, 'expected measurement policy is empty');
         }
@@ -291,7 +291,7 @@ async function runAciChecks(report, nonce, options = {}) {
                 .filter(([name, allowed]) => {
                 const rawValues = Array.isArray(allowed) ? allowed : [allowed];
                 const values = rawValues
-                    .filter((v) => typeof v === 'string')
+                    .filter((v) => typeof v === 'string' && v.trim().length > 0)
                     .map(normalize);
                 const actualValue = Object.hasOwn(measurements, name) ? measurements[name] : undefined;
                 return !actualValue || values.length === 0 || !values.includes(normalize(actualValue));

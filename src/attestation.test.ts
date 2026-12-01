@@ -650,12 +650,14 @@ describe('verifyAttestation', () => {
     expect(result.errors).toEqual([]);
   });
 
-  it('handles undefined expectedMeasurements entries and non-string response.nonce without throwing', async () => {
+  it('fails closed on undefined expectedMeasurements entries and non-string response.nonce without throwing', async () => {
     const res1 = await verifyAttestation(makeResponse(), clientNonce, {
-      expectedMeasurements: { mrTd: undefined },
+      dcapVerifier: async () => ({ status: 'UpToDate', advisoryIds: [] }),
+      expectedMeasurements: { mrTd: '0'.repeat(96), rtMr0: undefined },
     });
     expect(res1.measurementsVerified).toBe(false);
-    expect(res1.errors).toContainEqual(expect.stringContaining('empty'));
+    expect(res1.verificationLevel).toBe('dcap');
+    expect(res1.errors).toContainEqual(expect.stringContaining('rtMr0'));
 
     const res2 = await verifyAttestation(
       makeResponse({ nonce: 12345 as unknown as string }),

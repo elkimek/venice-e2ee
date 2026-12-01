@@ -276,14 +276,18 @@ function verifyMeasurements(
     keyof TdxMeasurements,
     string | string[] | undefined
   ]>) {
-    if (allowedValue === undefined) continue;
     const rawValues = Array.isArray(allowedValue) ? allowedValue : [allowedValue];
     const allowed = rawValues
-      .filter((v): v is string => typeof v === 'string')
+      .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       .map(normalizeMeasurement);
     checked += 1;
+    if (allowed.length === 0) {
+      matched = false;
+      errors.push(`Invalid expected TDX measurement value: ${name}`);
+      continue;
+    }
     const actualValue = Object.hasOwn(actual, name) ? actual[name] : undefined;
-    if (!actualValue || allowed.length === 0 || !allowed.includes(normalizeMeasurement(actualValue))) {
+    if (!actualValue || !allowed.includes(normalizeMeasurement(actualValue))) {
       matched = false;
       errors.push(`TDX measurement mismatch: ${name}`);
     }
