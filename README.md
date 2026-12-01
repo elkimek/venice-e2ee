@@ -398,7 +398,7 @@ const tools = [{
 // 1. Fold tool schemas and any prior tool-call history into message content.
 const toolPrompt = buildToolSystemPrompt(tools, 'auto');
 const messages = [
-  { role: 'system', content: toolPrompt },
+  ...(toolPrompt ? [{ role: 'system', content: toolPrompt }] : []),
   ...renderToolMessages(conversation),
 ];
 
@@ -557,7 +557,7 @@ See [RELEASING.md](https://github.com/elkimek/venice-e2ee/blob/main/RELEASING.md
 ## Acknowledgments
 
 - [Phala Network](https://phala.network/) — TDX DCAP quote verification is powered by [`@phala/dcap-qvl`](https://github.com/Phala-Network/dcap-qvl) (Apache-2.0), a pure JavaScript implementation of the Intel DCAP Quote Verification Library.
-- [Paul Miller](https://paulmillr.com/) — ECDH key exchange uses [`@noble/secp256k1`](https://github.com/paulmillr/noble-secp256k1) and key derivation uses [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (MIT), audited noble cryptography libraries.
+- [Paul Miller](https://paulmillr.com/) — ECDH key exchange and ECDSA verification use [`@noble/secp256k1`](https://github.com/paulmillr/noble-secp256k1) and SHA-256 / Keccak-256 hashing uses [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (MIT), audited noble cryptography libraries. HKDF and AES-GCM use the Web Crypto API.
 
 ## License
 

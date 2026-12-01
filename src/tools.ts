@@ -72,7 +72,14 @@ export function flattenMessageContent(
 ): string {
   if (typeof content === 'string') return content;
   if (content === null || content === undefined) return '';
-  if (!Array.isArray(content)) return String(content);
+  if (!Array.isArray(content)) {
+    if (typeof content === 'object') {
+      throw new TypeError(
+        'Unsupported message content object: Venice E2EE models accept text or text content parts only.'
+      );
+    }
+    return String(content);
+  }
 
   return content
     .map((part) => {
@@ -311,7 +318,7 @@ function partialTagSuffixLength(text: string, tag: string): number {
 /** Strip markdown fences the model may wrap the JSON payload in. */
 function stripFences(block: string): string {
   const trimmed = block.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(trimmed);
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
   return fenced ? fenced[1].trim() : trimmed;
 }
 
@@ -336,11 +343,10 @@ function findTagOutsideJsonString(text: string, tag: string): number {
 }
 
 /**
- * Extract the first balanced JSON object or array from `text`, ignoring
- * brackets inside strings. Lets a block parse even when the model appends stray
- * text after the payload or leaves the block unterminated.
+ * Locate the first balanced JSON object or array in `text`, ignoring brackets
+ * inside strings. Returns both the slice and its `[start, end)` bounds.
  */
-function firstJsonValue(text: string): string | null {
+function firstJsonValueSpan(text: string): { value: string; start: number; end: number } | null {
   const objectAt = text.indexOf('{');
   const arrayAt = text.indexOf('[');
   const start =
@@ -363,9 +369,20 @@ function firstJsonValue(text: string): string | null {
     }
     if (ch === '"') inString = true;
     else if (ch === openCh) depth++;
-    else if (ch === closeCh && --depth === 0) return text.slice(start, i + 1);
+    else if (ch === closeCh && --depth === 0) {
+      return { value: text.slice(start, i + 1), start, end: i + 1 };
+    }
   }
   return null;
+}
+
+/**
+ * Extract the first balanced JSON object or array from `text`, ignoring
+ * brackets inside strings. Lets a block parse even when the model appends stray
+ * text after the payload or leaves the block unterminated.
+ */
+function firstJsonValue(text: string): string | null {
+  return firstJsonValueSpan(text)?.value ?? null;
 }
 
 /**
@@ -546,13 +563,21 @@ function parseArgValue(raw: string): unknown {
   }
 }
 
-const ARG_TAG = /<\/?arg_(?:key|value)>/g;
 const ARG_VALUE_CLOSE = '</arg_value>';
 const ARG_VALUE_OPEN = '<arg_value>';
 const ARG_KEY_OPEN = '<arg_key>';
 /** Any arg tag appearing as literal text where a value is expected. */
 const ANY_ARG_TAG = /<\/?arg_(?:key|value)>/;
 const FUNCTION_NAME = /^[A-Za-z_][\w.-]*$/;
+
+function setOwnArg(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
 
 /**
  * A key that arrived with its value still attached by a separator, as happens
@@ -573,8 +598,8 @@ function parseArgKeyValueBody(
   text: string,
   lookup?: Map<string, ToolFunctionDefinition>
 ): ToolCall[] {
-  ARG_TAG.lastIndex = 0;
-  const firstTag = ARG_TAG.exec(text);
+  const argTag = /<\/?arg_(?:key|value)>/g;
+  const firstTag = argTag.exec(text);
   if (!firstTag) return [];
 
   const name = text.slice(0, firstTag.index).trim();
@@ -602,7 +627,7 @@ function parseArgKeyValueBody(
     // own, and splitting on the first of those cuts the key in half.
     const assigned = KEY_ASSIGNMENT.exec(trimmed);
     if (assigned) {
-      args[assigned[1]] = parseArgValue(trimmed.slice(assigned[0].length));
+      setOwnArg(args, assigned[1], parseArgValue(trimmed.slice(assigned[0].length)));
       pendingKey = null;
       return;
     }
@@ -611,7 +636,7 @@ function parseArgKeyValueBody(
     // value that lost its own tag.
     const gap = trimmed.search(/\s/);
     if (gap !== -1) {
-      args[cleanKey(trimmed.slice(0, gap))] = parseArgValue(trimmed.slice(gap + 1));
+      setOwnArg(args, cleanKey(trimmed.slice(0, gap)), parseArgValue(trimmed.slice(gap + 1)));
       pendingKey = null;
       return;
     }
@@ -619,10 +644,10 @@ function parseArgKeyValueBody(
     pendingKey = cleanKey(trimmed);
   };
 
-  ARG_TAG.lastIndex = firstTag.index;
-  for (let tag = ARG_TAG.exec(text); tag !== null; ) {
-    const start = ARG_TAG.lastIndex;
-    const next = ARG_TAG.exec(text);
+  argTag.lastIndex = firstTag.index;
+  for (let tag = argTag.exec(text); tag !== null; ) {
+    const start = argTag.lastIndex;
+    const next = argTag.exec(text);
     const segment = text.slice(start, next ? next.index : text.length);
 
     if (tag[0] === '<arg_value>') {
@@ -644,10 +669,10 @@ function parseArgKeyValueBody(
         if (reopens > 0 || closes > 1 || (closes === 0 && nextKeyAt !== -1)) return [];
 
         const close = window.indexOf(ARG_VALUE_CLOSE);
-        args[pendingKey] = parseArgValue(close === -1 ? window : window.slice(0, close));
+        setOwnArg(args, pendingKey, parseArgValue(close === -1 ? window : window.slice(0, close)));
         pendingKey = null;
-        ARG_TAG.lastIndex = start + (close === -1 ? window.length : close);
-        tag = ARG_TAG.exec(text);
+        argTag.lastIndex = start + (close === -1 ? window.length : close);
+        tag = argTag.exec(text);
         continue;
       } else {
         // No key is pending, so this value tag has to carry its own key —
@@ -694,6 +719,7 @@ const LEADING_ARG_TAGS = /^(?:<\/?arg_(?:key|value)>)+/;
  * without touching text inside string values.
  */
 function quoteBareKeys(text: string): string {
+  const keyPattern = /([A-Za-z_][\w.-]*)(\s*:)/y;
   let out = '';
   let inString = false;
   let escaped = false;
@@ -718,7 +744,8 @@ function quoteBareKeys(text: string): string {
       continue;
     }
 
-    const key = /^([A-Za-z_][\w.-]*)(\s*:)/.exec(text.slice(i));
+    keyPattern.lastIndex = i;
+    const key = keyPattern.exec(text);
     if (key && /[{,[]\s*$/.test(out)) {
       out += `"${key[1]}"${key[2]}`;
       i += key[0].length;
@@ -845,7 +872,7 @@ function parseLineDelimitedBody(
     // a silently edited pattern would run and return the wrong answer.
     const key = rest[i].replace(LEADING_ARG_TAGS, '');
     if (!declared.has(key)) return [];
-    args[key] = parseArgValue(rest[i + 1]);
+    setOwnArg(args, key, parseArgValue(rest[i + 1]));
   }
 
   return [
@@ -862,8 +889,18 @@ function looksLikeJsonStart(text: string): boolean {
   const trimmed = text.trimStart();
   if (!trimmed) return true; // only whitespace so far — undecided
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return true;
-  // A fence may not have its language tag yet, so match progressively.
-  return '```json'.startsWith(trimmed.slice(0, 7)) && trimmed.startsWith('`');
+  if (!trimmed.startsWith('`')) return false;
+  // A fence may arrive progressively, with or without a `json` language tag.
+  if (trimmed.length < 3) return '```'.startsWith(trimmed);
+  if (!trimmed.startsWith('```')) return false;
+  const afterTicks = trimmed.slice(3);
+  const lower = afterTicks.toLowerCase();
+  if ('json'.startsWith(lower)) return true;
+  const body = lower.startsWith('json') ? afterTicks.slice(4) : afterTicks;
+  const afterWs = body.trimStart();
+  // A non-json info string like ```python has no whitespace before it.
+  if (body.length === afterWs.length) return false;
+  return afterWs.length === 0 || afterWs.startsWith('{') || afterWs.startsWith('[');
 }
 
 export interface ParseResult {
@@ -975,20 +1012,23 @@ export class ToolCallStreamParser {
   flush(): ParseResult {
     const toolCalls: ToolCall[] = [];
     let raw = '';
+    let remainder = '';
 
     if (this.openTag) {
       // The block never closed as far as the string-aware scan could tell, but
       // that scan is defeated by an unbalanced quote in a non-JSON body — GLM's
       // `<arg_value>"/etc/hosts</arg_value>` for instance. Nothing more is
       // coming, so trust a plain text match for the terminator now.
-      let block = this.buffer;
       const plainClose = this.buffer.indexOf(this.openTag.close);
-      if (plainClose !== -1) block = this.buffer.slice(0, plainClose);
+      const block = plainClose !== -1 ? this.buffer.slice(0, plainClose) : this.buffer;
 
       const calls = this.parseBlocks(block);
       if (calls.length > 0) {
         toolCalls.push(...calls);
         this.calls.push(...calls);
+        if (plainClose !== -1) {
+          remainder = this.buffer.slice(plainClose + this.openTag.close.length);
+        }
       } else {
         // Not parseable as a tool call — surface it rather than swallowing it.
         raw = this.openTag.open + this.buffer;
@@ -999,6 +1039,23 @@ export class ToolCallStreamParser {
 
     this.buffer = '';
     this.openTag = null;
+
+    if (remainder) {
+      // Re-process anything that followed the recovered closing tag so later
+      // tool calls or trailing prose are never silently dropped.
+      const gatedHead = this.gate(raw, toolCalls.length > 0, false);
+      const pushedTail = this.push(remainder);
+      const flushedTail = this.flush();
+      return {
+        content: gatedHead.content + pushedTail.content + flushedTail.content,
+        toolCalls: [
+          ...toolCalls,
+          ...gatedHead.toolCalls,
+          ...pushedTail.toolCalls,
+          ...flushedTail.toolCalls,
+        ],
+      };
+    }
 
     const gated = this.gate(raw, toolCalls.length > 0, true);
     return { content: gated.content, toolCalls: [...toolCalls, ...gated.toolCalls] };
@@ -1046,18 +1103,35 @@ export class ToolCallStreamParser {
     if (!looksLikeJsonStart(this.held)) return release();
     if (this.held.length > UNTAGGED_HOLD_LIMIT) return release();
 
-    const candidate = firstJsonValue(stripFences(this.held));
-    if (candidate === null) return atEnd ? release() : { content: '', toolCalls: [] };
+    const trimmedStart = this.held.trimStart();
+    const isFenced = trimmedStart.startsWith('```');
+    let consumedEnd = this.held.length;
+    let jsonCandidate: string | null = null;
 
-    const calls = this.parseBlocks(this.held).filter((call) =>
+    if (isFenced) {
+      const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```/i.exec(this.held);
+      if (!fenced) return atEnd ? release() : { content: '', toolCalls: [] };
+      const innerSpan = firstJsonValueSpan(fenced[1]);
+      if (!innerSpan) return release();
+      jsonCandidate = innerSpan.value;
+      consumedEnd = fenced[0].length;
+    } else {
+      const span = firstJsonValueSpan(this.held);
+      if (!span) return atEnd ? release() : { content: '', toolCalls: [] };
+      jsonCandidate = span.value;
+      consumedEnd = span.end;
+    }
+
+    const calls = this.parseBlocks(jsonCandidate).filter((call) =>
       this.lookup.has(call.function.name)
     );
     if (calls.length === 0) return release();
 
+    const trailing = this.held.slice(consumedEnd);
     this.gateOpen = true;
     this.held = '';
     this.calls.push(...calls);
-    return { content: '', toolCalls: calls };
+    return { content: trailing, toolCalls: calls };
   }
 
   private parseBlocks(block: string): ToolCall[] {

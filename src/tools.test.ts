@@ -134,6 +134,12 @@ describe('flattenMessageContent', () => {
       flattenMessageContent([{ type: 'image_url', image_url: { url: 'http://x/y.png' } }])
     ).toThrow(/text only/);
   });
+
+  it('throws on plain non-array objects instead of stringifying to [object Object]', () => {
+    expect(() =>
+      flattenMessageContent({ type: 'text', text: 'oops' } as unknown as string)
+    ).toThrow(/Unsupported message content object/);
+  });
 });
 
 describe('renderToolMessages with multipart content', () => {
@@ -744,6 +750,52 @@ describe('untagged tool calls', () => {
       { tools: [weatherTool] }
     );
     expect(toolCalls).toHaveLength(1);
+  });
+
+  it('recovers a bare JSON call wrapped in a plain markdown fence without a language tag', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '```\n{"name": "get_weather", "arguments": {"city": "Vienna"}}\n```',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0].function.name).toBe('get_weather');
+    expect(content).toBe('');
+  });
+
+  it('streams non-JSON fenced code blocks immediately instead of buffering', () => {
+    const parser = new ToolCallStreamParser({ tools: [weatherTool] });
+    const first = parser.push('```python\nprint("hi")\n');
+    expect(first.content).toBe('```python\nprint("hi")\n');
+    expect(first.toolCalls).toHaveLength(0);
+  });
+
+  it('preserves trailing prose after an untagged JSON tool call', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '{"name": "get_weather", "arguments": {"city": "Vienna"}} Checking now.',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(content).toBe(' Checking now.');
+  });
+
+  it('preserves trailing prose and subsequent calls after an unbalanced-quote block on flush', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    const { content, toolCalls } = parseToolCalls(
+      '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>"/etc/hosts</arg_value></tool_call>' +
+        ' next ' +
+        '<tool_call>{"name":"read","arguments":{"filePath":"/etc/passwd"}}</tool_call>',
+      { tools: [readTool] }
+    );
+    expect(toolCalls).toHaveLength(2);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ filePath: '/etc/hosts' });
+    expect(JSON.parse(toolCalls[1].function.arguments)).toEqual({ filePath: '/etc/passwd' });
+    expect(content).toBe(' next ');
   });
 
   it('leaves a JSON answer alone when it names no declared tool', () => {

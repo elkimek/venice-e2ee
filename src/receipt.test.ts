@@ -574,6 +574,59 @@ describe('verifyReceipt', () => {
       expect(names).not.toContain('signature_recovers_to_attested_key');
       expect(names).not.toContain('signed_text_matches_receipt_hashes');
     });
+
+    it('rejects a forged signing_address when attestation.signing_key derives a different address', async () => {
+      const attackerKey = utils.randomSecretKey();
+      const attackerAddress = `0x${toHex(deriveEthAddress(toHex(getPublicKey(attackerKey, false))))}`;
+      const realPubKeyHex = toHex(getPublicKey(privateKey, false));
+
+      const fixture = await build({
+        attestation: {
+          signing_key: realPubKeyHex,
+          signing_address: attackerAddress,
+        },
+        signatureResponse: {
+          signing_address: attackerAddress,
+          text: signedText,
+          signature: await personalSign(signedText, attackerKey),
+        },
+      });
+
+      const result = await verifyReceipt(
+        fixture.signatureResponse,
+        fixture.attestation,
+        options(fixture)
+      );
+      expect(result.verified).toBe(false);
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ name: 'signing_address_cross_check', ok: false })
+      );
+      expect(result.checks).toContainEqual(
+        expect.objectContaining({ name: 'signature_recovers_to_attested_key', ok: false })
+      );
+    });
+
+    it('derives the attested address from attestation.signing_key when signing_address is absent', async () => {
+      const realPubKeyHex = toHex(getPublicKey(privateKey, false));
+      const fixture = await build({
+        attestation: {
+          signing_key: realPubKeyHex,
+          signing_address: undefined,
+        },
+        signatureResponse: {
+          signing_address: address.slice(2), // without 0x prefix
+          text: signedText,
+          signature: await personalSign(signedText, privateKey),
+        },
+      });
+
+      const result = await verifyReceipt(
+        fixture.signatureResponse,
+        fixture.attestation,
+        options(fixture)
+      );
+      expect(result.verified).toBe(true);
+    });
   });
 });
 

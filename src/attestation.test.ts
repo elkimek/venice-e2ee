@@ -559,4 +559,108 @@ describe('verifyAttestation', () => {
     const result = await verifyAttestation(makeResponse(), clientNonce);
     expect(result.dcap).toBeUndefined();
   });
+
+  it('rejects a signing_address that disagrees with signing_key', async () => {
+    const result = await verifyAttestation(
+      makeResponse({ signing_address: '0x' + '11'.repeat(20) }),
+      clientNonce
+    );
+    expect(result.signingKeyBound).toBe(false);
+    expect(result.verificationLevel).toBe('none');
+    expect(result.errors).toContainEqual(expect.stringContaining('signing_address'));
+  });
+
+  it('accepts a signing_address matching signing_key (with or without 0x)', async () => {
+    const hexAddr = toHex(ethAddr);
+    const withPrefix = await verifyAttestation(
+      makeResponse({ signing_address: `0x${hexAddr.toUpperCase()}` }),
+      clientNonce
+    );
+    expect(withPrefix.errors).toEqual([]);
+    expect(withPrefix.signingKeyBound).toBe(true);
+
+    const withoutPrefix = await verifyAttestation(
+      makeResponse({ signing_address: hexAddr }),
+      clientNonce
+    );
+    expect(withoutPrefix.errors).toEqual([]);
+  });
+
+  it('never reports verificationLevel dcap or measured when binding or debug checks fail', async () => {
+    const wrongNonce = crypto.getRandomValues(new Uint8Array(32));
+    const reportData = buildReportData(ethAddr, wrongNonce);
+    const result = await verifyAttestation(
+      makeResponse({ quoteOverrides: { reportData, debugMode: true } }),
+      clientNonce,
+      {
+        dcapVerifier: async () => ({ status: 'UpToDate', advisoryIds: [] }),
+        expectedMeasurements: { mrTd: '0'.repeat(96) },
+      }
+    );
+    expect(result.dcapVerified).toBe(true);
+    expect(result.debugMode).toBe(true);
+    expect(result.nonceVerified).toBe(false);
+    expect(result.verificationLevel).toBe('none');
+  });
+
+  it('parses TDX Quote v5 (TD10 body type 2 and TD15 body type 3) at offset 54', async () => {
+    const buildV5Quote = (bodyType: 2 | 3, bodySize: number) => {
+      const quote = new Uint8Array(54 + bodySize);
+      quote[0] = 5; // version = 5
+      quote[4] = 0x81; // teeType = TDX
+      quote[48] = bodyType; // bodyType uint16LE
+      quote[50] = bodySize & 0xff;
+      quote[51] = (bodySize >> 8) & 0xff;
+      quote.set(buildReportData(ethAddr, clientNonce), 54 + 520);
+      return toHex(quote);
+    };
+
+    const td10 = await verifyAttestation(
+      makeResponse({ intel_quote: buildV5Quote(2, 584) }),
+      clientNonce
+    );
+    expect(td10.errors).toEqual([]);
+    expect(td10.verificationLevel).toBe('binding');
+
+    const td15 = await verifyAttestation(
+      makeResponse({ intel_quote: buildV5Quote(3, 648) }),
+      clientNonce
+    );
+    expect(td15.errors).toEqual([]);
+    expect(td15.verificationLevel).toBe('binding');
+  });
+
+  it('rejects unsupported TDX quote versions', async () => {
+    const quote = new Uint8Array(632);
+    quote[0] = 3; // SGX v3
+    quote[4] = 0x81;
+    const result = await verifyAttestation(
+      makeResponse({ intel_quote: toHex(quote) }),
+      clientNonce
+    );
+    expect(result.errors).toContainEqual(expect.stringContaining('Unsupported TDX quote version'));
+  });
+
+  it('accepts whitespace-wrapped base64 quotes', async () => {
+    const response = makeResponse();
+    const quoteBytes = fromHex(response.intel_quote!);
+    const b64 = btoa(String.fromCharCode(...quoteBytes));
+    response.intel_quote = `${b64.slice(0, 64)}\n${b64.slice(64)}\n`;
+    const result = await verifyAttestation(response, clientNonce);
+    expect(result.errors).toEqual([]);
+  });
+
+  it('handles undefined expectedMeasurements entries and non-string response.nonce without throwing', async () => {
+    const res1 = await verifyAttestation(makeResponse(), clientNonce, {
+      expectedMeasurements: { mrTd: undefined },
+    });
+    expect(res1.measurementsVerified).toBe(false);
+    expect(res1.errors).toContainEqual(expect.stringContaining('empty'));
+
+    const res2 = await verifyAttestation(
+      makeResponse({ nonce: 12345 as unknown as string }),
+      clientNonce
+    );
+    expect(res2.errors).toContainEqual(expect.stringContaining('response nonce does not match'));
+  });
 });

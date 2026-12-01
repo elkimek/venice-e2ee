@@ -271,8 +271,13 @@ async function runAciChecks(
   const quote = attestation?.evidence?.quote;
   const workloadId = report?.workload_id;
   const keysetDigest = report?.workload_keyset_digest;
-  const staleAfter = attestation?.freshness?.stale_after ?? null;
-  const sourceCommit = attestation?.source_provenance?.repo_commit ?? null;
+  const rawStaleAfter = attestation?.freshness?.stale_after;
+  const staleAfter =
+    typeof rawStaleAfter === 'number' && Number.isFinite(rawStaleAfter) ? rawStaleAfter : null;
+  const sourceCommit =
+    typeof attestation?.source_provenance?.repo_commit === 'string'
+      ? attestation.source_provenance.repo_commit
+      : null;
 
   let nonceBound = false;
 
@@ -308,11 +313,21 @@ async function runAciChecks(
   // The digests the quote will be checked against have to be the ones this
   // keyset actually produces, or the binding proves something about a keyset
   // nobody is using.
+  const identityKey = keyset.workload_identity?.public_key;
+  if (
+    !identityKey ||
+    typeof identityKey.algo !== 'string' ||
+    typeof identityKey.public_key !== 'string'
+  ) {
+    add('keyset_recomputes', false, 'workload_keyset is missing a valid workload_identity.public_key');
+    return fail();
+  }
+
   let computedDigest: string;
   let computedWorkloadId: string;
   try {
     computedDigest = computeWorkloadKeysetDigest(keyset);
-    computedWorkloadId = computeWorkloadId(keyset.workload_identity.public_key);
+    computedWorkloadId = computeWorkloadId(identityKey);
   } catch (error: unknown) {
     add(
       'keyset_recomputes',
@@ -356,15 +371,23 @@ async function runAciChecks(
   // is unavailable, fail explicitly: the other keyset checks are internally
   // consistent but do not tie that keyset to the quote.
   if (nonce !== undefined) {
-    const expectedReportData = aciReportData(workloadId, keysetDigest, nonce);
-    nonceBound = constantTimeEqual(reportData.slice(0, 32), expectedReportData);
-    add(
-      'report_data_binds_keyset_and_nonce',
-      nonceBound,
-      nonceBound
-        ? undefined
-        : `quote REPORTDATA starts ${toHex(reportData.slice(0, 32))}, statement hashes to ${toHex(expectedReportData)}`
-    );
+    if (typeof nonce !== 'string' || nonce.length === 0) {
+      add(
+        'report_data_binds_keyset_and_nonce',
+        false,
+        'verification nonce must be a non-empty string'
+      );
+    } else {
+      const expectedReportData = aciReportData(workloadId, keysetDigest, nonce);
+      nonceBound = constantTimeEqual(reportData.slice(0, 32), expectedReportData);
+      add(
+        'report_data_binds_keyset_and_nonce',
+        nonceBound,
+        nonceBound
+          ? undefined
+          : `quote REPORTDATA starts ${toHex(reportData.slice(0, 32))}, statement hashes to ${toHex(expectedReportData)}`
+      );
+    }
   } else {
     add(
       'report_data_binds_keyset_and_nonce',
@@ -422,13 +445,22 @@ async function runAciChecks(
     }
   }
 
-  if (staleAfter !== null) {
-    const fresh = now() <= staleAfter + clockSkewSeconds;
-    add(
-      'report_fresh',
-      fresh,
-      fresh ? undefined : `report went stale at ${new Date(staleAfter * 1000).toISOString()}`
-    );
+  if (rawStaleAfter !== undefined && rawStaleAfter !== null) {
+    if (staleAfter === null) {
+      add('report_fresh', false, 'report freshness stale_after is not a finite number');
+    } else {
+      const fresh = now() <= staleAfter + clockSkewSeconds;
+      let staleLabel: string;
+      const staleDate = new Date(staleAfter * 1000);
+      staleLabel = Number.isNaN(staleDate.getTime())
+        ? `unix ${staleAfter}`
+        : staleDate.toISOString();
+      add(
+        'report_fresh',
+        fresh,
+        fresh ? undefined : `report went stale at ${staleLabel}`
+      );
+    }
   }
 
   if (dcapVerifier) {
@@ -454,17 +486,23 @@ async function runAciChecks(
   }
 
   if (expectedMeasurements && measurements) {
-    const entries = Object.entries(expectedMeasurements) as Array<
-      [keyof TdxMeasurements, string | string[]]
-    >;
+    const entries = (
+      Object.entries(expectedMeasurements) as Array<
+        [keyof TdxMeasurements, string | string[] | undefined]
+      >
+    ).filter(([, allowed]) => allowed !== undefined);
     if (entries.length === 0) {
       add('measurements_allowed', false, 'expected measurement policy is empty');
     } else {
       const normalize = (value: string): string => value.toLowerCase().replace(/^0x/, '');
       const mismatched = entries
         .filter(([name, allowed]) => {
-          const values = (Array.isArray(allowed) ? allowed : [allowed]).map(normalize);
-          return !measurements![name] || !values.includes(normalize(measurements![name]));
+          const rawValues = Array.isArray(allowed) ? allowed : [allowed];
+          const values = rawValues
+            .filter((v): v is string => typeof v === 'string')
+            .map(normalize);
+          const actualValue = Object.hasOwn(measurements!, name) ? measurements![name] : undefined;
+          return !actualValue || values.length === 0 || !values.includes(normalize(actualValue));
         })
         .map(([name]) => name);
       add(

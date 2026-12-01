@@ -1,16 +1,24 @@
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { fromHex, toHex } from './crypto.js';
 // ── TDX quote layout ──────────────────────────────────────────────────
-// Header: 48 bytes (version, attestationKeyType, teeType, ...)
-// TDX Body starts at offset 48:
+// Header: 48 bytes (version uint16LE, attKeyType uint16LE, teeType uint32LE, ...)
+// Quote v4: TD10 Body starts at offset 48 (584 bytes)
+// Quote v5: 6-byte body header (bodyType uint16LE, bodySize uint32LE) at offset 48,
+//           TD10/TD15 Body starts at offset 54 (>= 584 bytes for type 2, >= 648 for type 3)
+// Within TD Body:
 //   tdAttributes   @ body+120  (8 bytes)
 //   reportData     @ body+520  (64 bytes)
-const TDX_BODY_OFFSET = 48;
-const TD_ATTRIBUTES_OFFSET = TDX_BODY_OFFSET + 120;
+const TDX_HEADER_LEN = 48;
+const TDX_V5_BODY_HEADER_LEN = 6;
+const TDX_V4_BODY_OFFSET = TDX_HEADER_LEN;
+const TDX_V5_BODY_OFFSET = TDX_HEADER_LEN + TDX_V5_BODY_HEADER_LEN;
+const TD_ATTRIBUTES_BODY_OFFSET = 120;
 const TD_ATTRIBUTES_LEN = 8;
-const REPORT_DATA_OFFSET = TDX_BODY_OFFSET + 520;
+const REPORT_DATA_BODY_OFFSET = 520;
 const REPORT_DATA_LEN = 64;
-const MIN_QUOTE_LEN = REPORT_DATA_OFFSET + REPORT_DATA_LEN; // 632 bytes
+const MIN_TD10_BODY_LEN = REPORT_DATA_BODY_OFFSET + REPORT_DATA_LEN; // 584 bytes
+const MIN_TD15_BODY_LEN = 648;
+const MIN_QUOTE_LEN = TDX_V4_BODY_OFFSET + MIN_TD10_BODY_LEN; // 632 bytes
 const MEASUREMENT_LAYOUT = [
     ['mrSeam', 16],
     ['mrSignerSeam', 64],
@@ -52,11 +60,16 @@ function constantTimeEqual(a, b) {
 }
 /** Decode the endpoint's quote representation. Venice has documented both hex and base64. */
 function decodeQuote(quote) {
-    const value = quote.startsWith('0x') ? quote.slice(2) : quote;
-    if (value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value))
-        return fromHex(value);
+    const trimmed = quote.trim();
+    const hexCandidate = trimmed.startsWith('0x') || trimmed.startsWith('0X')
+        ? trimmed.slice(2)
+        : trimmed;
+    if (hexCandidate.length > 0 && hexCandidate.length % 2 === 0 && /^[0-9a-f]+$/i.test(hexCandidate)) {
+        return fromHex(hexCandidate);
+    }
     try {
-        const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
+        const compact = trimmed.replace(/\s+/g, '');
+        const normalized = compact.replace(/-/g, '+').replace(/_/g, '/');
         const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
         const binary = atob(padded);
         return Uint8Array.from(binary, (char) => char.charCodeAt(0));
@@ -66,7 +79,7 @@ function decodeQuote(quote) {
     }
 }
 /**
- * Parse a TDX quote and extract fields needed for verification.
+ * Parse a TDX quote (v4 or v5) and extract fields needed for verification.
  *
  * Exported for the ACI report profile in `./aci.js`, which reads the same
  * REPORTDATA and measurements out of the same quote layout but checks a
@@ -77,18 +90,46 @@ export function parseTdxQuote(quote) {
     if (bytes.length < MIN_QUOTE_LEN) {
         throw new Error(`TDX quote too short: ${bytes.length} bytes (need >= ${MIN_QUOTE_LEN})`);
     }
+    // version is a uint16LE at offset 0
+    const version = bytes[0] | (bytes[1] << 8);
     // teeType is a uint32LE at offset 4
-    const teeType = bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24);
+    const teeType = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
     if (teeType !== TDX_TEE_TYPE) {
         throw new Error(`Not a TDX quote: teeType=0x${teeType.toString(16)} (expected 0x81)`);
     }
+    let bodyOffset;
+    if (version === 4) {
+        bodyOffset = TDX_V4_BODY_OFFSET;
+    }
+    else if (version === 5) {
+        const bodyType = bytes[TDX_HEADER_LEN] | (bytes[TDX_HEADER_LEN + 1] << 8);
+        const bodySize = (bytes[TDX_HEADER_LEN + 2] |
+            (bytes[TDX_HEADER_LEN + 3] << 8) |
+            (bytes[TDX_HEADER_LEN + 4] << 16) |
+            (bytes[TDX_HEADER_LEN + 5] << 24)) >>>
+            0;
+        const minBodyLen = bodyType === 2 ? MIN_TD10_BODY_LEN : bodyType === 3 ? MIN_TD15_BODY_LEN : null;
+        if (minBodyLen === null) {
+            throw new Error(`Unsupported TDX v5 quote body type: ${bodyType} (expected 2 or 3)`);
+        }
+        if (bodySize < minBodyLen || TDX_V5_BODY_OFFSET + bodySize > bytes.length) {
+            throw new Error(`Invalid TDX v5 quote body size: ${bodySize} bytes (quote length ${bytes.length})`);
+        }
+        bodyOffset = TDX_V5_BODY_OFFSET;
+    }
+    else {
+        throw new Error(`Unsupported TDX quote version: ${version} (expected 4 or 5)`);
+    }
+    if (bytes.length < bodyOffset + MIN_TD10_BODY_LEN) {
+        throw new Error(`TDX quote too short: ${bytes.length} bytes (need >= ${bodyOffset + MIN_TD10_BODY_LEN})`);
+    }
     return {
         bytes,
-        tdAttributes: bytes.slice(TD_ATTRIBUTES_OFFSET, TD_ATTRIBUTES_OFFSET + TD_ATTRIBUTES_LEN),
-        reportData: bytes.slice(REPORT_DATA_OFFSET, REPORT_DATA_OFFSET + REPORT_DATA_LEN),
+        tdAttributes: bytes.slice(bodyOffset + TD_ATTRIBUTES_BODY_OFFSET, bodyOffset + TD_ATTRIBUTES_BODY_OFFSET + TD_ATTRIBUTES_LEN),
+        reportData: bytes.slice(bodyOffset + REPORT_DATA_BODY_OFFSET, bodyOffset + REPORT_DATA_BODY_OFFSET + REPORT_DATA_LEN),
         measurements: Object.fromEntries(MEASUREMENT_LAYOUT.map(([name, offset]) => [
             name,
-            toHex(bytes.slice(TDX_BODY_OFFSET + offset, TDX_BODY_OFFSET + offset + 48)),
+            toHex(bytes.slice(bodyOffset + offset, bodyOffset + offset + 48)),
         ])),
     };
 }
@@ -99,10 +140,15 @@ function verifyMeasurements(actual, expected, errors) {
     let checked = 0;
     let matched = true;
     for (const [name, allowedValue] of Object.entries(expected)) {
-        const allowed = (Array.isArray(allowedValue) ? allowedValue : [allowedValue])
+        if (allowedValue === undefined)
+            continue;
+        const rawValues = Array.isArray(allowedValue) ? allowedValue : [allowedValue];
+        const allowed = rawValues
+            .filter((v) => typeof v === 'string')
             .map(normalizeMeasurement);
         checked += 1;
-        if (!actual[name] || !allowed.includes(normalizeMeasurement(actual[name]))) {
+        const actualValue = Object.hasOwn(actual, name) ? actual[name] : undefined;
+        if (!actualValue || allowed.length === 0 || !allowed.includes(normalizeMeasurement(actualValue))) {
             matched = false;
             errors.push(`TDX measurement mismatch: ${name}`);
         }
@@ -148,30 +194,35 @@ export async function verifyAttestation(response, clientNonce, verifierOrOptions
     let measurementsVerified = null;
     let gpu;
     let gpuVerified = false;
-    const result = () => ({
-        nonceVerified,
-        signingKeyBound,
-        debugMode,
-        serverTdxValid,
-        serverVerified,
-        dcap,
-        dcapVerified,
-        gpu,
-        gpuVerified,
-        measurements,
-        measurementsVerified,
-        verificationLevel: dcapVerified
-            ? (measurementsVerified === true ? 'measured' : 'dcap')
-            : (nonceVerified && signingKeyBound && !debugMode ? 'binding' : 'none'),
-        errors,
-    });
+    const result = () => {
+        const bindingOk = nonceVerified && signingKeyBound && !debugMode;
+        return {
+            nonceVerified,
+            signingKeyBound,
+            debugMode,
+            serverTdxValid,
+            serverVerified,
+            dcap,
+            dcapVerified,
+            gpu,
+            gpuVerified,
+            measurements,
+            measurementsVerified,
+            verificationLevel: bindingOk
+                ? (dcapVerified ? (measurementsVerified === true ? 'measured' : 'dcap') : 'binding')
+                : 'none',
+            errors,
+        };
+    };
     if (clientNonce.length !== 32) {
         errors.push(`Invalid client nonce length: ${clientNonce.length} (expected 32)`);
         return result();
     }
     const clientNonceHex = toHex(clientNonce);
-    if (response.nonce && normalizeMeasurement(response.nonce) !== clientNonceHex) {
-        errors.push('Attestation response nonce does not match the requested nonce');
+    if (response.nonce !== undefined && response.nonce !== '') {
+        if (typeof response.nonce !== 'string' || normalizeMeasurement(response.nonce) !== clientNonceHex) {
+            errors.push('Attestation response nonce does not match the requested nonce');
+        }
     }
     if (expectedModelId && response.model !== expectedModelId) {
         errors.push(`Attestation model mismatch: expected ${expectedModelId}, received ${response.model || 'missing'}`);
@@ -247,6 +298,14 @@ export async function verifyAttestation(response, clientNonce, verifierOrOptions
         signingKeyBound = constantTimeEqual(addressInReport, expectedAddress);
         if (!signingKeyBound) {
             errors.push('Signing key not bound to TEE: Ethereum address mismatch in REPORTDATA');
+        }
+        if (response.signing_address !== undefined) {
+            const expectedHex = toHex(expectedAddress);
+            if (typeof response.signing_address !== 'string' ||
+                normalizeMeasurement(response.signing_address.trim()) !== expectedHex) {
+                signingKeyBound = false;
+                errors.push('Attestation signing_address does not match the Ethereum address derived from signing_key');
+            }
         }
     }
     catch (e) {

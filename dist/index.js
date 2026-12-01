@@ -1,6 +1,7 @@
 import { generateKeypair, deriveAESKey, encryptMessage, decryptChunk, toHex, } from './crypto.js';
 import { decryptSSEStream } from './stream.js';
 import { flattenMessageContent } from './tools.js';
+import { stripTrailingSlashes } from './url.js';
 import { verifyAttestation, } from './attestation.js';
 const DEFAULT_BASE_URL = 'https://api.venice.ai';
 const DEFAULT_SESSION_TTL = 30 * 60 * 1000; // 30 minutes
@@ -9,12 +10,20 @@ export function createVeniceE2EE(options) {
     if (!shouldVerify && (requireDcap || requireGpu || expectedMeasurements)) {
         throw new Error('Attestation policy cannot be required when verifyAttestation is false');
     }
+    const normalizedBaseUrl = stripTrailingSlashes(baseUrl);
     let _session = null;
     let _pendingSession = null;
+    let _pendingModelId = null;
+    let _sessionGeneration = 0;
+    function assertActivePrivateKey(privateKey) {
+        if (privateKey.length !== 32 || privateKey.every((byte) => byte === 0)) {
+            throw new Error('E2EE session has been cleared — create a new session and retry.');
+        }
+    }
     async function fetchAttestation(modelId) {
         const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
         const nonce = toHex(nonceBytes);
-        const url = `${baseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
+        const url = `${normalizedBaseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
         const res = await fetch(url, {
             headers: { Authorization: `Bearer ${apiKey}` },
         });
@@ -29,52 +38,68 @@ export function createVeniceE2EE(options) {
             Date.now() - _session.created < sessionTTL) {
             return _session;
         }
-        // Deduplicate concurrent calls for the same session
-        if (_pendingSession)
+        // Deduplicate concurrent calls only when they target the same model.
+        if (_pendingSession && _pendingModelId === modelId)
             return _pendingSession;
-        _pendingSession = _createSessionInner(modelId);
+        const generation = ++_sessionGeneration;
+        const pending = _createSessionInner(modelId, generation);
+        _pendingSession = pending;
+        _pendingModelId = modelId;
         try {
-            return await _pendingSession;
+            return await pending;
         }
         finally {
-            _pendingSession = null;
-        }
-    }
-    async function _createSessionInner(modelId) {
-        const keypair = generateKeypair();
-        const { response, nonceBytes } = await fetchAttestation(modelId);
-        const modelPubKeyHex = response.signing_key || response.signing_public_key;
-        if (!modelPubKeyHex) {
-            throw new Error('No signing key in attestation response');
-        }
-        // Verify attestation if enabled
-        let attestation;
-        if (shouldVerify) {
-            attestation = await verifyAttestation(response, nonceBytes, {
-                dcapVerifier,
-                requireDcap,
-                gpuVerifier,
-                requireGpu,
-                expectedMeasurements,
-                expectedModelId: modelId,
-            });
-            if (attestation.errors.length > 0) {
-                throw new Error(`TEE attestation verification failed:\n  - ${attestation.errors.join('\n  - ')}`);
+            if (_pendingSession === pending) {
+                _pendingSession = null;
+                _pendingModelId = null;
             }
         }
-        const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
-        // Zeroize old session private key before replacing
-        if (_session)
-            _session.privateKey.fill(0);
-        _session = {
-            ...keypair,
-            modelPubKeyHex,
-            aesKey,
-            modelId,
-            created: Date.now(),
-            attestation,
-        };
-        return _session;
+    }
+    async function _createSessionInner(modelId, generation) {
+        const keypair = generateKeypair();
+        try {
+            const { response, nonceBytes } = await fetchAttestation(modelId);
+            const modelPubKeyHex = response.signing_key || response.signing_public_key;
+            if (!modelPubKeyHex) {
+                throw new Error('No signing key in attestation response');
+            }
+            // Verify attestation if enabled
+            let attestation;
+            if (shouldVerify) {
+                attestation = await verifyAttestation(response, nonceBytes, {
+                    dcapVerifier,
+                    requireDcap,
+                    gpuVerifier,
+                    requireGpu,
+                    expectedMeasurements,
+                    expectedModelId: modelId,
+                });
+                if (attestation.errors.length > 0) {
+                    throw new Error(`TEE attestation verification failed:\n  - ${attestation.errors.join('\n  - ')}`);
+                }
+            }
+            const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
+            const session = {
+                ...keypair,
+                modelPubKeyHex,
+                aesKey,
+                modelId,
+                created: Date.now(),
+                attestation,
+            };
+            // Only cache if no newer createSession or clearSession superseded this call.
+            if (generation === _sessionGeneration) {
+                // Zeroize old cached session private key before replacing.
+                if (_session)
+                    _session.privateKey.fill(0);
+                _session = session;
+            }
+            return session;
+        }
+        catch (error) {
+            keypair.privateKey.fill(0);
+            throw error;
+        }
     }
     async function encrypt(messages, session) {
         // Every role must be encrypted, assistant and tool included: the TEE rejects
@@ -102,9 +127,11 @@ export function createVeniceE2EE(options) {
         };
     }
     async function decrypt(hexChunk, session) {
+        assertActivePrivateKey(session.privateKey);
         return decryptChunk(session.privateKey, hexChunk, allowPlaintextResponses);
     }
     async function* decryptStream(body, session) {
+        assertActivePrivateKey(session.privateKey);
         yield* decryptSSEStream(body, session.privateKey, allowPlaintextResponses);
     }
     /**
@@ -115,11 +142,12 @@ export function createVeniceE2EE(options) {
      * prove the completion came from the attested enclave.
      */
     async function fetchResponseSignature(modelId, requestId) {
-        const url = `${baseUrl}/api/v1/tee/signature?model=${encodeURIComponent(modelId)}` +
+        const url = `${normalizedBaseUrl}/api/v1/tee/signature?model=${encodeURIComponent(modelId)}` +
             `&request_id=${encodeURIComponent(requestId)}`;
         const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey}` } });
         if (!res.ok) {
-            throw new Error(`TEE signature fetch failed (${res.status}): ${await res.text()}`);
+            const detail = await res.text().catch(() => '');
+            throw new Error(`TEE signature fetch failed (${res.status}): ${detail.slice(0, 200)}`);
         }
         return res.json();
     }
@@ -134,6 +162,9 @@ export function createVeniceE2EE(options) {
         return response;
     }
     function clearSession() {
+        _sessionGeneration++;
+        _pendingSession = null;
+        _pendingModelId = null;
         if (_session) {
             _session.privateKey.fill(0);
             _session = null;

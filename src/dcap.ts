@@ -27,10 +27,26 @@ async function loadPhala(): Promise<PhalaDcapModule> {
   const packageName = '@phala/dcap-qvl';
   try {
     return await import(packageName) as PhalaDcapModule;
-  } catch {
-    throw new Error(
-      '@phala/dcap-qvl is required for DCAP verification. Install it: npm install @phala/dcap-qvl'
-    );
+  } catch (error: unknown) {
+    const code =
+      error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code)
+        : '';
+    const message = error instanceof Error ? error.message : String(error);
+    const missingPeer =
+      message.includes(packageName) &&
+      (code === 'ERR_MODULE_NOT_FOUND' ||
+        code === 'MODULE_NOT_FOUND' ||
+        /(?:Cannot find (?:package|module)|Could not resolve|Failed to resolve module specifier)/i.test(
+          message
+        ));
+    if (missingPeer) {
+      throw new Error(
+        '@phala/dcap-qvl is required for DCAP verification. Install it: npm install @phala/dcap-qvl',
+        { cause: error }
+      );
+    }
+    throw new Error(`Failed to load ${packageName}: ${message}`, { cause: error });
   }
 }
 

@@ -47,30 +47,46 @@ export class VeniceStreamError extends Error {
         this.error = error;
     }
 }
+const MAX_LINE_BUFFER_CHARS = 16 * 1024 * 1024; // 16 MiB cap on an unterminated SSE line
 export async function* decryptSSEStream(body, privateKey, allowPlaintextResponses = false) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    // Snapshot the private key so an external session refresh/zeroization cannot
+    // break an active stream mid-flight; zeroize this copy in finally.
+    const streamKey = new Uint8Array(privateKey);
     let buffer = '';
+    let streamDone = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
+            if (done)
+                streamDone = true;
             buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+            if (buffer.length > MAX_LINE_BUFFER_CHARS) {
+                throw new Error('Venice stream exceeded maximum SSE line buffer size');
+            }
             const lines = buffer.split('\n');
             // At EOF the remainder is the final line, not the start of a later one.
             buffer = done ? '' : lines.pop();
             for (const line of lines) {
-                if (!line.startsWith('data: '))
+                if (!line.startsWith('data:'))
                     continue;
-                const data = line.slice(6).trim();
+                // Per the SSE spec, a single space after `data:` is optional.
+                const rawPayload = line.startsWith('data: ') ? line.slice(6) : line.slice(5);
+                const data = rawPayload.trim();
                 if (data === '[DONE]')
                     return;
-                let event;
+                let parsed;
                 try {
-                    event = JSON.parse(data);
+                    parsed = JSON.parse(data);
                 }
                 catch {
                     throw new Error('Venice stream contained a malformed event; the response is incomplete');
                 }
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error('Venice stream contained a malformed event; the response is incomplete');
+                }
+                const event = parsed;
                 // Venice reports failures after the 200 status as an in-band event. Skipping
                 // it made a failed response indistinguishable from an empty one until EOF.
                 if (event.error !== undefined && event.error !== null) {
@@ -80,11 +96,11 @@ export async function* decryptSSEStream(body, privateKey, allowPlaintextResponse
                 if (content === undefined || content === null)
                     continue;
                 try {
-                    yield await decryptChunk(privateKey, content, allowPlaintextResponses);
+                    yield await decryptChunk(streamKey, content, allowPlaintextResponses);
                 }
                 catch (e) {
-                    if (e instanceof DOMException && e.name === 'OperationError') {
-                        throw new Error('E2EE decryption failed — session may be stale. Clear the session and retry.');
+                    if ((e instanceof DOMException || e instanceof Error) && e.name === 'OperationError') {
+                        throw new Error('E2EE decryption failed — session may be stale. Clear the session and retry.', { cause: e });
                     }
                     throw e;
                 }
@@ -95,6 +111,10 @@ export async function* decryptSSEStream(body, privateKey, allowPlaintextResponse
         throw new Error('Venice stream ended without [DONE]; the response is truncated');
     }
     finally {
+        streamKey.fill(0);
+        if (!streamDone) {
+            await reader.cancel().catch(() => { });
+        }
         reader.releaseLock();
     }
 }

@@ -131,7 +131,7 @@ export function recoverReceiptSigner(text, signatureHex) {
         throw new TypeError('Receipt signature must be 65 recoverable bytes of hex');
     }
     let recovery = Number.parseInt(clean.slice(128, 130), 16);
-    if (recovery >= 27 && recovery <= 30)
+    if (recovery === 27 || recovery === 28)
         recovery -= 27;
     if (recovery !== 0 && recovery !== 1) {
         throw new TypeError(`Unsupported recovery id ${clean.slice(128, 130)}`);
@@ -167,6 +167,38 @@ function exactlyOneEvent(receipt, type) {
 }
 function isReceiptBody(value) {
     return typeof value === 'string' || value instanceof Uint8Array;
+}
+function normalizeEthAddress(address) {
+    const clean = address.trim().toLowerCase().replace(/^0x/, '');
+    return `0x${clean}`;
+}
+function resolveAttestedAddress(attestation) {
+    const rawAddress = attestation.signing_address;
+    const normalizedRaw = typeof rawAddress === 'string' && rawAddress.trim().length > 0
+        ? normalizeEthAddress(rawAddress)
+        : undefined;
+    const signingKey = attestation.signing_key || attestation.signing_public_key;
+    if (signingKey !== undefined) {
+        if (typeof signingKey !== 'string') {
+            return { error: 'attestation signing_key is not a string' };
+        }
+        let derived;
+        try {
+            derived = `0x${toHex(deriveEthAddress(signingKey))}`;
+        }
+        catch (error) {
+            return {
+                error: `failed to derive attested signing address from signing_key: ${error instanceof Error ? error.message : String(error)}`,
+            };
+        }
+        if (normalizedRaw !== undefined && normalizedRaw !== derived) {
+            return {
+                error: `attestation signing_address ${normalizedRaw} does not match signing_key address ${derived}`,
+            };
+        }
+        return { address: derived };
+    }
+    return { address: normalizedRaw };
 }
 /**
  * Verify a receipt against an independently established workload trust anchor.
@@ -293,12 +325,22 @@ export async function verifyReceipt(signatureResponse, attestation, options) {
         : `computed ${responseHash}, receipt ${responseHashField} says ${typeof receiptResponseHash === 'string' ? receiptResponseHash : 'missing or ambiguous event'}`);
     const rawAttestationAddress = attestation.signing_address;
     const rawSignatureAddress = signatureResponse.signing_address;
-    const attestationAddress = typeof rawAttestationAddress === 'string' ? rawAttestationAddress.toLowerCase() : undefined;
-    const signatureAddress = typeof rawSignatureAddress === 'string' ? rawSignatureAddress.toLowerCase() : undefined;
-    if (rawAttestationAddress !== undefined || rawSignatureAddress !== undefined) {
-        add('signing_address_cross_check', Boolean(attestationAddress && signatureAddress && attestationAddress === signatureAddress), attestationAddress && signatureAddress && attestationAddress === signatureAddress
+    const resolvedAttestation = resolveAttestedAddress(attestation);
+    const attestationAddress = resolvedAttestation.address;
+    const signatureAddress = typeof rawSignatureAddress === 'string' && rawSignatureAddress.trim().length > 0
+        ? normalizeEthAddress(rawSignatureAddress)
+        : undefined;
+    if (resolvedAttestation.error ||
+        rawAttestationAddress !== undefined ||
+        rawSignatureAddress !== undefined) {
+        const crossCheckOk = Boolean(!resolvedAttestation.error &&
+            attestationAddress &&
+            signatureAddress &&
+            attestationAddress === signatureAddress);
+        add('signing_address_cross_check', crossCheckOk, crossCheckOk
             ? undefined
-            : `${signatureAddress ?? 'missing'} vs attestation ${attestationAddress ?? 'missing'}`);
+            : resolvedAttestation.error ??
+                `${signatureAddress ?? 'missing'} vs attestation ${attestationAddress ?? 'missing'}`);
     }
     // The one binding in a receipt that reaches the quote without passing through
     // the keyset. Checked only when the gateway serves it, since pre-ACI
@@ -317,7 +359,10 @@ export async function verifyReceipt(signatureResponse, attestation, options) {
             : expectedText === signedText
                 ? undefined
                 : `signature covers "${signedText}", receipt hashes give "${expectedText}"`);
-        if (!attestationAddress) {
+        if (resolvedAttestation.error) {
+            add('signature_recovers_to_attested_key', false, resolvedAttestation.error);
+        }
+        else if (!attestationAddress) {
             add('signature_recovers_to_attested_key', false, 'attestation carried no signing address to compare with the recovered signer');
         }
         else {

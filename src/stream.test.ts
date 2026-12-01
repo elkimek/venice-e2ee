@@ -347,4 +347,54 @@ describe('decryptSSEStream', () => {
 
     expect(await collect(createSSEStream(events), client.privateKey)).toEqual(['ok']);
   });
+
+  it('parses SSE data lines without an optional space after data:', async () => {
+    const client = generateKeypair();
+    const cipherHex = await encryptForStream('tight', client.privateKey, client.pubKeyHex);
+    const event = JSON.stringify({ choices: [{ delta: { content: cipherHex } }] });
+    const stream = createRawStream(`data:${event}\n\ndata:[DONE]\n\n`);
+
+    expect(await collect(stream, client.privateKey)).toEqual(['tight']);
+
+    const errStream = createRawStream(
+      `data:${JSON.stringify({ error: { message: 'boom', code: 'err_1' } })}\n\ndata:[DONE]\n\n`
+    );
+    await expect(collect(errStream, client.privateKey)).rejects.toMatchObject({
+      name: 'VeniceStreamError',
+      code: 'err_1',
+    });
+  });
+
+  it('reports non-object JSON SSE payloads as malformed events', async () => {
+    const client = generateKeypair();
+    await expect(
+      collect(createSSEStream(['null', '[DONE]']), client.privateKey)
+    ).rejects.toThrow('malformed event');
+    await expect(
+      collect(createSSEStream(['[]', '[DONE]']), client.privateKey)
+    ).rejects.toThrow('malformed event');
+  });
+
+  it('cancels the underlying reader on early exit or [DONE] before EOF', async () => {
+    const client = generateKeypair();
+    const cipherHex = await encryptForStream('first', client.privateKey, client.pubKeyHex);
+    let cancelled = false;
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          enc.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: cipherHex } }] })}\n\ndata: [DONE]\n\n`
+          )
+        );
+        // Intentionally never closed to simulate a keep-alive stream after [DONE].
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+
+    expect(await collect(stream, client.privateKey)).toEqual(['first']);
+    expect(cancelled).toBe(true);
+  });
 });

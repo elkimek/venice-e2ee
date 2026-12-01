@@ -180,4 +180,31 @@ describe('decryptChunk plaintext policy', () => {
       'invalid ephemeral public key'
     );
   });
+
+  it('passes through odd-length hex >= 187 chars when allowPlaintext is true', async () => {
+    const kp = generateKeypair();
+    const oddHex = 'a'.repeat(187);
+    expect(await decryptChunk(kp.privateKey, oddHex, true)).toBe(oddHex);
+    await expect(decryptChunk(kp.privateKey, oddHex, false)).rejects.toThrow('unencrypted content');
+  });
+
+  it('derives AES keys from 0x-prefixed and 128-char uncompressed public keys', async () => {
+    const alice = generateKeypair();
+    const bob = generateKeypair();
+    const k1 = await deriveAESKey(alice.privateKey, `0x${bob.pubKeyHex}`);
+    const k2 = await deriveAESKey(alice.privateKey, bob.pubKeyHex.slice(2));
+    const ct1 = await encryptMessage(k1, alice.publicKey, 'via 0x');
+    const ct2 = await encryptMessage(k2, alice.publicKey, 'via 128-hex');
+    expect(await decryptChunk(bob.privateKey, ct1)).toBe('via 0x');
+    expect(await decryptChunk(bob.privateKey, ct2)).toBe('via 128-hex');
+  });
+
+  it('rejects invalid client public key bytes in encryptMessage', async () => {
+    const alice = generateKeypair();
+    const bob = generateKeypair();
+    const key = await deriveAESKey(alice.privateKey, bob.pubKeyHex);
+    await expect(encryptMessage(key, new Uint8Array(33), 'hello')).rejects.toThrow(
+      /65 uncompressed bytes/
+    );
+  });
 });

@@ -580,8 +580,18 @@ function generateKeypair() {
   const pubKeyHex = toHex(publicKey);
   return { privateKey, publicKey, pubKeyHex };
 }
+function normalizePublicKeyHex(hex) {
+  let clean2 = hex.trim();
+  if (clean2.startsWith("0x") || clean2.startsWith("0X")) clean2 = clean2.slice(2);
+  if (clean2.length === 128) clean2 = "04" + clean2;
+  return clean2;
+}
 async function deriveAESKey(myPrivateKey, theirPublicKeyHex) {
-  const sharedPoint = getSharedSecret(myPrivateKey, fromHex(theirPublicKeyHex), false);
+  const sharedPoint = getSharedSecret(
+    myPrivateKey,
+    fromHex(normalizePublicKeyHex(theirPublicKeyHex)),
+    false
+  );
   const xCoord = sharedPoint.slice(1, 33);
   try {
     const hkdfKey = await crypto.subtle.importKey(
@@ -609,6 +619,9 @@ async function deriveAESKey(myPrivateKey, theirPublicKeyHex) {
   }
 }
 async function encryptMessage(aesKey, clientPubKeyBytes, plaintext) {
+  if (clientPubKeyBytes.length !== 65 || clientPubKeyBytes[0] !== 4) {
+    throw new Error("Client public key must be 65 uncompressed bytes starting with 0x04");
+  }
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
@@ -628,7 +641,7 @@ async function decryptChunk(clientPrivateKey, hexString, allowPlaintext = false)
   if (!hexString || /^\s+$/.test(hexString)) {
     return hexString;
   }
-  const encrypted = hexString.length >= 186 && /^[0-9a-f]+$/i.test(hexString);
+  const encrypted = hexString.length >= 186 && hexString.length % 2 === 0 && /^[0-9a-f]+$/i.test(hexString);
   if (!encrypted) {
     if (allowPlaintext) return hexString;
     throw new Error("Venice E2EE response contained unencrypted content");
@@ -668,37 +681,50 @@ var VeniceStreamError = class extends Error {
     this.error = error;
   }
 };
+var MAX_LINE_BUFFER_CHARS = 16 * 1024 * 1024;
 async function* decryptSSEStream(body, privateKey, allowPlaintextResponses = false) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
+  const streamKey = new Uint8Array(privateKey);
   let buffer = "";
+  let streamDone = false;
   try {
     while (true) {
       const { done, value } = await reader.read();
+      if (done) streamDone = true;
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_LINE_BUFFER_CHARS) {
+        throw new Error("Venice stream exceeded maximum SSE line buffer size");
+      }
       const lines = buffer.split("\n");
       buffer = done ? "" : lines.pop();
       for (const line of lines) {
-        if (!line.startsWith("data: ")) continue;
-        const data = line.slice(6).trim();
+        if (!line.startsWith("data:")) continue;
+        const rawPayload = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
+        const data = rawPayload.trim();
         if (data === "[DONE]") return;
-        let event;
+        let parsed;
         try {
-          event = JSON.parse(data);
+          parsed = JSON.parse(data);
         } catch {
           throw new Error("Venice stream contained a malformed event; the response is incomplete");
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Venice stream contained a malformed event; the response is incomplete");
+        }
+        const event = parsed;
         if (event.error !== void 0 && event.error !== null) {
           throw new VeniceStreamError(event.error);
         }
         const content = event.choices?.[0]?.delta?.content;
         if (content === void 0 || content === null) continue;
         try {
-          yield await decryptChunk(privateKey, content, allowPlaintextResponses);
+          yield await decryptChunk(streamKey, content, allowPlaintextResponses);
         } catch (e) {
-          if (e instanceof DOMException && e.name === "OperationError") {
+          if ((e instanceof DOMException || e instanceof Error) && e.name === "OperationError") {
             throw new Error(
-              "E2EE decryption failed \u2014 session may be stale. Clear the session and retry."
+              "E2EE decryption failed \u2014 session may be stale. Clear the session and retry.",
+              { cause: e }
             );
           }
           throw e;
@@ -708,6 +734,11 @@ async function* decryptSSEStream(body, privateKey, allowPlaintextResponses = fal
     }
     throw new Error("Venice stream ended without [DONE]; the response is truncated");
   } finally {
+    streamKey.fill(0);
+    if (!streamDone) {
+      await reader.cancel().catch(() => {
+      });
+    }
     reader.releaseLock();
   }
 }
@@ -716,7 +747,14 @@ async function* decryptSSEStream(body, privateKey, allowPlaintextResponses = fal
 function flattenMessageContent(content) {
   if (typeof content === "string") return content;
   if (content === null || content === void 0) return "";
-  if (!Array.isArray(content)) return String(content);
+  if (!Array.isArray(content)) {
+    if (typeof content === "object") {
+      throw new TypeError(
+        "Unsupported message content object: Venice E2EE models accept text or text content parts only."
+      );
+    }
+    return String(content);
+  }
   return content.map((part) => {
     if (typeof part === "string") return part;
     if (part?.type === "text" || part?.type === "input_text" || part?.type === "output_text") {
@@ -864,7 +902,7 @@ function partialTagSuffixLength(text, tag) {
 }
 function stripFences(block) {
   const trimmed = block.trim();
-  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/.exec(trimmed);
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
   return fenced ? fenced[1].trim() : trimmed;
 }
 function findTagOutsideJsonString(text, tag) {
@@ -883,7 +921,7 @@ function findTagOutsideJsonString(text, tag) {
   }
   return -1;
 }
-function firstJsonValue(text) {
+function firstJsonValueSpan(text) {
   const objectAt = text.indexOf("{");
   const arrayAt = text.indexOf("[");
   const start = objectAt === -1 ? arrayAt : arrayAt === -1 ? objectAt : Math.min(objectAt, arrayAt);
@@ -903,9 +941,14 @@ function firstJsonValue(text) {
     }
     if (ch === '"') inString = true;
     else if (ch === openCh) depth++;
-    else if (ch === closeCh && --depth === 0) return text.slice(start, i + 1);
+    else if (ch === closeCh && --depth === 0) {
+      return { value: text.slice(start, i + 1), start, end: i + 1 };
+    }
   }
   return null;
+}
+function firstJsonValue(text) {
+  return firstJsonValueSpan(text)?.value ?? null;
 }
 function escapeJsonControlChars(text) {
   const named = {
@@ -1019,12 +1062,19 @@ function parseArgValue(raw) {
     return trimmed.length > 1 && trimmed.startsWith('"') && !trimmed.endsWith('"') ? trimmed.slice(1) : trimmed;
   }
 }
-var ARG_TAG = /<\/?arg_(?:key|value)>/g;
 var ARG_VALUE_CLOSE = "</arg_value>";
 var ARG_VALUE_OPEN = "<arg_value>";
 var ARG_KEY_OPEN = "<arg_key>";
 var ANY_ARG_TAG = /<\/?arg_(?:key|value)>/;
 var FUNCTION_NAME = /^[A-Za-z_][\w.-]*$/;
+function setOwnArg(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true
+  });
+}
 var KEY_ASSIGNMENT = /^["'\s]*([A-Za-z_][\w.-]*)["'\]\s]*[:=]\s*/;
 function declaredProperties(fn) {
   const properties = fn?.parameters?.properties;
@@ -1032,8 +1082,8 @@ function declaredProperties(fn) {
   return new Set(Object.keys(properties));
 }
 function parseArgKeyValueBody(text, lookup) {
-  ARG_TAG.lastIndex = 0;
-  const firstTag = ARG_TAG.exec(text);
+  const argTag = /<\/?arg_(?:key|value)>/g;
+  const firstTag = argTag.exec(text);
   if (!firstTag) return [];
   const name = text.slice(0, firstTag.index).trim();
   if (!FUNCTION_NAME.test(name)) return [];
@@ -1046,22 +1096,22 @@ function parseArgKeyValueBody(text, lookup) {
     if (!trimmed) return;
     const assigned = KEY_ASSIGNMENT.exec(trimmed);
     if (assigned) {
-      args[assigned[1]] = parseArgValue(trimmed.slice(assigned[0].length));
+      setOwnArg(args, assigned[1], parseArgValue(trimmed.slice(assigned[0].length)));
       pendingKey = null;
       return;
     }
     const gap = trimmed.search(/\s/);
     if (gap !== -1) {
-      args[cleanKey(trimmed.slice(0, gap))] = parseArgValue(trimmed.slice(gap + 1));
+      setOwnArg(args, cleanKey(trimmed.slice(0, gap)), parseArgValue(trimmed.slice(gap + 1)));
       pendingKey = null;
       return;
     }
     pendingKey = cleanKey(trimmed);
   };
-  ARG_TAG.lastIndex = firstTag.index;
-  for (let tag = ARG_TAG.exec(text); tag !== null; ) {
-    const start = ARG_TAG.lastIndex;
-    const next = ARG_TAG.exec(text);
+  argTag.lastIndex = firstTag.index;
+  for (let tag = argTag.exec(text); tag !== null; ) {
+    const start = argTag.lastIndex;
+    const next = argTag.exec(text);
     const segment = text.slice(start, next ? next.index : text.length);
     if (tag[0] === "<arg_value>") {
       if (pendingKey !== null) {
@@ -1072,10 +1122,10 @@ function parseArgKeyValueBody(text, lookup) {
         const reopens = window.split(ARG_VALUE_OPEN).length - 1;
         if (reopens > 0 || closes > 1 || closes === 0 && nextKeyAt !== -1) return [];
         const close = window.indexOf(ARG_VALUE_CLOSE);
-        args[pendingKey] = parseArgValue(close === -1 ? window : window.slice(0, close));
+        setOwnArg(args, pendingKey, parseArgValue(close === -1 ? window : window.slice(0, close)));
         pendingKey = null;
-        ARG_TAG.lastIndex = start + (close === -1 ? window.length : close);
-        tag = ARG_TAG.exec(text);
+        argTag.lastIndex = start + (close === -1 ? window.length : close);
+        tag = argTag.exec(text);
         continue;
       } else {
         const assigned = KEY_ASSIGNMENT.exec(segment.trim());
@@ -1103,6 +1153,7 @@ function parseArgKeyValueBody(text, lookup) {
 var ONLY_ARG_TAGS = /^(?:<\/?arg_(?:key|value)>)+$/;
 var LEADING_ARG_TAGS = /^(?:<\/?arg_(?:key|value)>)+/;
 function quoteBareKeys(text) {
+  const keyPattern = /([A-Za-z_][\w.-]*)(\s*:)/y;
   let out = "";
   let inString = false;
   let escaped = false;
@@ -1123,7 +1174,8 @@ function quoteBareKeys(text) {
       i++;
       continue;
     }
-    const key = /^([A-Za-z_][\w.-]*)(\s*:)/.exec(text.slice(i));
+    keyPattern.lastIndex = i;
+    const key = keyPattern.exec(text);
     if (key && /[{,[]\s*$/.test(out)) {
       out += `"${key[1]}"${key[2]}`;
       i += key[0].length;
@@ -1172,7 +1224,7 @@ function parseLineDelimitedBody(text, lookup) {
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i].replace(LEADING_ARG_TAGS, "");
     if (!declared.has(key)) return [];
-    args[key] = parseArgValue(rest[i + 1]);
+    setOwnArg(args, key, parseArgValue(rest[i + 1]));
   }
   return [
     {
@@ -1186,7 +1238,16 @@ function looksLikeJsonStart(text) {
   const trimmed = text.trimStart();
   if (!trimmed) return true;
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) return true;
-  return "```json".startsWith(trimmed.slice(0, 7)) && trimmed.startsWith("`");
+  if (!trimmed.startsWith("`")) return false;
+  if (trimmed.length < 3) return "```".startsWith(trimmed);
+  if (!trimmed.startsWith("```")) return false;
+  const afterTicks = trimmed.slice(3);
+  const lower = afterTicks.toLowerCase();
+  if ("json".startsWith(lower)) return true;
+  const body = lower.startsWith("json") ? afterTicks.slice(4) : afterTicks;
+  const afterWs = body.trimStart();
+  if (body.length === afterWs.length) return false;
+  return afterWs.length === 0 || afterWs.startsWith("{") || afterWs.startsWith("[");
 }
 var ToolCallStreamParser = class {
   buffer = "";
@@ -1256,14 +1317,17 @@ var ToolCallStreamParser = class {
   flush() {
     const toolCalls = [];
     let raw = "";
+    let remainder = "";
     if (this.openTag) {
-      let block = this.buffer;
       const plainClose = this.buffer.indexOf(this.openTag.close);
-      if (plainClose !== -1) block = this.buffer.slice(0, plainClose);
+      const block = plainClose !== -1 ? this.buffer.slice(0, plainClose) : this.buffer;
       const calls = this.parseBlocks(block);
       if (calls.length > 0) {
         toolCalls.push(...calls);
         this.calls.push(...calls);
+        if (plainClose !== -1) {
+          remainder = this.buffer.slice(plainClose + this.openTag.close.length);
+        }
       } else {
         raw = this.openTag.open + this.buffer;
       }
@@ -1272,6 +1336,20 @@ var ToolCallStreamParser = class {
     }
     this.buffer = "";
     this.openTag = null;
+    if (remainder) {
+      const gatedHead = this.gate(raw, toolCalls.length > 0, false);
+      const pushedTail = this.push(remainder);
+      const flushedTail = this.flush();
+      return {
+        content: gatedHead.content + pushedTail.content + flushedTail.content,
+        toolCalls: [
+          ...toolCalls,
+          ...gatedHead.toolCalls,
+          ...pushedTail.toolCalls,
+          ...flushedTail.toolCalls
+        ]
+      };
+    }
     const gated = this.gate(raw, toolCalls.length > 0, true);
     return { content: gated.content, toolCalls: [...toolCalls, ...gated.toolCalls] };
   }
@@ -1309,16 +1387,32 @@ var ToolCallStreamParser = class {
     };
     if (!looksLikeJsonStart(this.held)) return release();
     if (this.held.length > UNTAGGED_HOLD_LIMIT) return release();
-    const candidate = firstJsonValue(stripFences(this.held));
-    if (candidate === null) return atEnd ? release() : { content: "", toolCalls: [] };
-    const calls = this.parseBlocks(this.held).filter(
+    const trimmedStart = this.held.trimStart();
+    const isFenced = trimmedStart.startsWith("```");
+    let consumedEnd = this.held.length;
+    let jsonCandidate = null;
+    if (isFenced) {
+      const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```/i.exec(this.held);
+      if (!fenced) return atEnd ? release() : { content: "", toolCalls: [] };
+      const innerSpan = firstJsonValueSpan(fenced[1]);
+      if (!innerSpan) return release();
+      jsonCandidate = innerSpan.value;
+      consumedEnd = fenced[0].length;
+    } else {
+      const span = firstJsonValueSpan(this.held);
+      if (!span) return atEnd ? release() : { content: "", toolCalls: [] };
+      jsonCandidate = span.value;
+      consumedEnd = span.end;
+    }
+    const calls = this.parseBlocks(jsonCandidate).filter(
       (call) => this.lookup.has(call.function.name)
     );
     if (calls.length === 0) return release();
+    const trailing = this.held.slice(consumedEnd);
     this.gateOpen = true;
     this.held = "";
     this.calls.push(...calls);
-    return { content: "", toolCalls: calls };
+    return { content: trailing, toolCalls: calls };
   }
   parseBlocks(block) {
     const text = stripFences(block);
@@ -1358,6 +1452,13 @@ function parseToolCalls(text, options = {}) {
     content: a.content + b.content,
     toolCalls: [...a.toolCalls, ...b.toolCalls]
   };
+}
+
+// src/url.ts
+function stripTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") end--;
+  return value.slice(0, end);
 }
 
 // node_modules/@noble/hashes/_u64.js
@@ -1717,12 +1818,17 @@ var genKeccak = (suffix, blockLen, outputLen, info = {}) => createHasher(() => n
 var keccak_256 = /* @__PURE__ */ genKeccak(1, 136, 32);
 
 // src/attestation.ts
-var TDX_BODY_OFFSET = 48;
-var TD_ATTRIBUTES_OFFSET = TDX_BODY_OFFSET + 120;
+var TDX_HEADER_LEN = 48;
+var TDX_V5_BODY_HEADER_LEN = 6;
+var TDX_V4_BODY_OFFSET = TDX_HEADER_LEN;
+var TDX_V5_BODY_OFFSET = TDX_HEADER_LEN + TDX_V5_BODY_HEADER_LEN;
+var TD_ATTRIBUTES_BODY_OFFSET = 120;
 var TD_ATTRIBUTES_LEN = 8;
-var REPORT_DATA_OFFSET = TDX_BODY_OFFSET + 520;
+var REPORT_DATA_BODY_OFFSET = 520;
 var REPORT_DATA_LEN = 64;
-var MIN_QUOTE_LEN = REPORT_DATA_OFFSET + REPORT_DATA_LEN;
+var MIN_TD10_BODY_LEN = REPORT_DATA_BODY_OFFSET + REPORT_DATA_LEN;
+var MIN_TD15_BODY_LEN = 648;
+var MIN_QUOTE_LEN = TDX_V4_BODY_OFFSET + MIN_TD10_BODY_LEN;
 var MEASUREMENT_LAYOUT = [
   ["mrSeam", 16],
   ["mrSignerSeam", 64],
@@ -1757,10 +1863,14 @@ function constantTimeEqual(a, b) {
   return diff === 0;
 }
 function decodeQuote(quote) {
-  const value = quote.startsWith("0x") ? quote.slice(2) : quote;
-  if (value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value)) return fromHex(value);
+  const trimmed = quote.trim();
+  const hexCandidate = trimmed.startsWith("0x") || trimmed.startsWith("0X") ? trimmed.slice(2) : trimmed;
+  if (hexCandidate.length > 0 && hexCandidate.length % 2 === 0 && /^[0-9a-f]+$/i.test(hexCandidate)) {
+    return fromHex(hexCandidate);
+  }
   try {
-    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+    const compact = trimmed.replace(/\s+/g, "");
+    const normalized = compact.replace(/-/g, "+").replace(/_/g, "/");
     const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
     const binary = atob(padded);
     return Uint8Array.from(binary, (char) => char.charCodeAt(0));
@@ -1775,20 +1885,51 @@ function parseTdxQuote(quote) {
       `TDX quote too short: ${bytes.length} bytes (need >= ${MIN_QUOTE_LEN})`
     );
   }
-  const teeType = bytes[4] | bytes[5] << 8 | bytes[6] << 16 | bytes[7] << 24;
+  const version = bytes[0] | bytes[1] << 8;
+  const teeType = (bytes[4] | bytes[5] << 8 | bytes[6] << 16 | bytes[7] << 24) >>> 0;
   if (teeType !== TDX_TEE_TYPE) {
     throw new Error(
       `Not a TDX quote: teeType=0x${teeType.toString(16)} (expected 0x81)`
     );
   }
+  let bodyOffset;
+  if (version === 4) {
+    bodyOffset = TDX_V4_BODY_OFFSET;
+  } else if (version === 5) {
+    const bodyType = bytes[TDX_HEADER_LEN] | bytes[TDX_HEADER_LEN + 1] << 8;
+    const bodySize = (bytes[TDX_HEADER_LEN + 2] | bytes[TDX_HEADER_LEN + 3] << 8 | bytes[TDX_HEADER_LEN + 4] << 16 | bytes[TDX_HEADER_LEN + 5] << 24) >>> 0;
+    const minBodyLen = bodyType === 2 ? MIN_TD10_BODY_LEN : bodyType === 3 ? MIN_TD15_BODY_LEN : null;
+    if (minBodyLen === null) {
+      throw new Error(`Unsupported TDX v5 quote body type: ${bodyType} (expected 2 or 3)`);
+    }
+    if (bodySize < minBodyLen || TDX_V5_BODY_OFFSET + bodySize > bytes.length) {
+      throw new Error(
+        `Invalid TDX v5 quote body size: ${bodySize} bytes (quote length ${bytes.length})`
+      );
+    }
+    bodyOffset = TDX_V5_BODY_OFFSET;
+  } else {
+    throw new Error(`Unsupported TDX quote version: ${version} (expected 4 or 5)`);
+  }
+  if (bytes.length < bodyOffset + MIN_TD10_BODY_LEN) {
+    throw new Error(
+      `TDX quote too short: ${bytes.length} bytes (need >= ${bodyOffset + MIN_TD10_BODY_LEN})`
+    );
+  }
   return {
     bytes,
-    tdAttributes: bytes.slice(TD_ATTRIBUTES_OFFSET, TD_ATTRIBUTES_OFFSET + TD_ATTRIBUTES_LEN),
-    reportData: bytes.slice(REPORT_DATA_OFFSET, REPORT_DATA_OFFSET + REPORT_DATA_LEN),
+    tdAttributes: bytes.slice(
+      bodyOffset + TD_ATTRIBUTES_BODY_OFFSET,
+      bodyOffset + TD_ATTRIBUTES_BODY_OFFSET + TD_ATTRIBUTES_LEN
+    ),
+    reportData: bytes.slice(
+      bodyOffset + REPORT_DATA_BODY_OFFSET,
+      bodyOffset + REPORT_DATA_BODY_OFFSET + REPORT_DATA_LEN
+    ),
     measurements: Object.fromEntries(
       MEASUREMENT_LAYOUT.map(([name, offset]) => [
         name,
-        toHex(bytes.slice(TDX_BODY_OFFSET + offset, TDX_BODY_OFFSET + offset + 48))
+        toHex(bytes.slice(bodyOffset + offset, bodyOffset + offset + 48))
       ])
     )
   };
@@ -1800,9 +1941,12 @@ function verifyMeasurements(actual, expected, errors) {
   let checked = 0;
   let matched = true;
   for (const [name, allowedValue] of Object.entries(expected)) {
-    const allowed = (Array.isArray(allowedValue) ? allowedValue : [allowedValue]).map(normalizeMeasurement);
+    if (allowedValue === void 0) continue;
+    const rawValues = Array.isArray(allowedValue) ? allowedValue : [allowedValue];
+    const allowed = rawValues.filter((v) => typeof v === "string").map(normalizeMeasurement);
     checked += 1;
-    if (!actual[name] || !allowed.includes(normalizeMeasurement(actual[name]))) {
+    const actualValue = Object.hasOwn(actual, name) ? actual[name] : void 0;
+    if (!actualValue || allowed.length === 0 || !allowed.includes(normalizeMeasurement(actualValue))) {
       matched = false;
       errors.push(`TDX measurement mismatch: ${name}`);
     }
@@ -1835,28 +1979,33 @@ async function verifyAttestation(response, clientNonce, verifierOrOptions) {
   let measurementsVerified = null;
   let gpu;
   let gpuVerified = false;
-  const result = () => ({
-    nonceVerified,
-    signingKeyBound,
-    debugMode,
-    serverTdxValid,
-    serverVerified,
-    dcap,
-    dcapVerified,
-    gpu,
-    gpuVerified,
-    measurements,
-    measurementsVerified,
-    verificationLevel: dcapVerified ? measurementsVerified === true ? "measured" : "dcap" : nonceVerified && signingKeyBound && !debugMode ? "binding" : "none",
-    errors
-  });
+  const result = () => {
+    const bindingOk = nonceVerified && signingKeyBound && !debugMode;
+    return {
+      nonceVerified,
+      signingKeyBound,
+      debugMode,
+      serverTdxValid,
+      serverVerified,
+      dcap,
+      dcapVerified,
+      gpu,
+      gpuVerified,
+      measurements,
+      measurementsVerified,
+      verificationLevel: bindingOk ? dcapVerified ? measurementsVerified === true ? "measured" : "dcap" : "binding" : "none",
+      errors
+    };
+  };
   if (clientNonce.length !== 32) {
     errors.push(`Invalid client nonce length: ${clientNonce.length} (expected 32)`);
     return result();
   }
   const clientNonceHex = toHex(clientNonce);
-  if (response.nonce && normalizeMeasurement(response.nonce) !== clientNonceHex) {
-    errors.push("Attestation response nonce does not match the requested nonce");
+  if (response.nonce !== void 0 && response.nonce !== "") {
+    if (typeof response.nonce !== "string" || normalizeMeasurement(response.nonce) !== clientNonceHex) {
+      errors.push("Attestation response nonce does not match the requested nonce");
+    }
   }
   if (expectedModelId && response.model !== expectedModelId) {
     errors.push(`Attestation model mismatch: expected ${expectedModelId}, received ${response.model || "missing"}`);
@@ -1932,6 +2081,15 @@ async function verifyAttestation(response, clientNonce, verifierOrOptions) {
       errors.push(
         "Signing key not bound to TEE: Ethereum address mismatch in REPORTDATA"
       );
+    }
+    if (response.signing_address !== void 0) {
+      const expectedHex = toHex(expectedAddress);
+      if (typeof response.signing_address !== "string" || normalizeMeasurement(response.signing_address.trim()) !== expectedHex) {
+        signingKeyBound = false;
+        errors.push(
+          "Attestation signing_address does not match the Ethereum address derived from signing_key"
+        );
+      }
     }
   } catch (e) {
     errors.push(
@@ -2397,7 +2555,7 @@ function recoverReceiptSigner(text, signatureHex) {
     throw new TypeError("Receipt signature must be 65 recoverable bytes of hex");
   }
   let recovery = Number.parseInt(clean2.slice(128, 130), 16);
-  if (recovery >= 27 && recovery <= 30) recovery -= 27;
+  if (recovery === 27 || recovery === 28) recovery -= 27;
   if (recovery !== 0 && recovery !== 1) {
     throw new TypeError(`Unsupported recovery id ${clean2.slice(128, 130)}`);
   }
@@ -2431,6 +2589,35 @@ function exactlyOneEvent(receipt, type) {
 }
 function isReceiptBody(value) {
   return typeof value === "string" || value instanceof Uint8Array;
+}
+function normalizeEthAddress(address) {
+  const clean2 = address.trim().toLowerCase().replace(/^0x/, "");
+  return `0x${clean2}`;
+}
+function resolveAttestedAddress(attestation) {
+  const rawAddress = attestation.signing_address;
+  const normalizedRaw = typeof rawAddress === "string" && rawAddress.trim().length > 0 ? normalizeEthAddress(rawAddress) : void 0;
+  const signingKey = attestation.signing_key || attestation.signing_public_key;
+  if (signingKey !== void 0) {
+    if (typeof signingKey !== "string") {
+      return { error: "attestation signing_key is not a string" };
+    }
+    let derived;
+    try {
+      derived = `0x${toHex(deriveEthAddress(signingKey))}`;
+    } catch (error) {
+      return {
+        error: `failed to derive attested signing address from signing_key: ${error instanceof Error ? error.message : String(error)}`
+      };
+    }
+    if (normalizedRaw !== void 0 && normalizedRaw !== derived) {
+      return {
+        error: `attestation signing_address ${normalizedRaw} does not match signing_key address ${derived}`
+      };
+    }
+    return { address: derived };
+  }
+  return { address: normalizedRaw };
 }
 async function verifyReceipt(signatureResponse, attestation, options) {
   const checks = [];
@@ -2572,13 +2759,17 @@ async function verifyReceipt(signatureResponse, attestation, options) {
   );
   const rawAttestationAddress = attestation.signing_address;
   const rawSignatureAddress = signatureResponse.signing_address;
-  const attestationAddress = typeof rawAttestationAddress === "string" ? rawAttestationAddress.toLowerCase() : void 0;
-  const signatureAddress = typeof rawSignatureAddress === "string" ? rawSignatureAddress.toLowerCase() : void 0;
-  if (rawAttestationAddress !== void 0 || rawSignatureAddress !== void 0) {
+  const resolvedAttestation = resolveAttestedAddress(attestation);
+  const attestationAddress = resolvedAttestation.address;
+  const signatureAddress = typeof rawSignatureAddress === "string" && rawSignatureAddress.trim().length > 0 ? normalizeEthAddress(rawSignatureAddress) : void 0;
+  if (resolvedAttestation.error || rawAttestationAddress !== void 0 || rawSignatureAddress !== void 0) {
+    const crossCheckOk = Boolean(
+      !resolvedAttestation.error && attestationAddress && signatureAddress && attestationAddress === signatureAddress
+    );
     add(
       "signing_address_cross_check",
-      Boolean(attestationAddress && signatureAddress && attestationAddress === signatureAddress),
-      attestationAddress && signatureAddress && attestationAddress === signatureAddress ? void 0 : `${signatureAddress ?? "missing"} vs attestation ${attestationAddress ?? "missing"}`
+      crossCheckOk,
+      crossCheckOk ? void 0 : resolvedAttestation.error ?? `${signatureAddress ?? "missing"} vs attestation ${attestationAddress ?? "missing"}`
     );
   }
   const signedText = signatureResponse.text;
@@ -2599,7 +2790,9 @@ async function verifyReceipt(signatureResponse, attestation, options) {
       expectedText !== null && expectedText === signedText,
       expectedText === null ? "receipt has no unambiguous request/response hash pair to compare" : expectedText === signedText ? void 0 : `signature covers "${signedText}", receipt hashes give "${expectedText}"`
     );
-    if (!attestationAddress) {
+    if (resolvedAttestation.error) {
+      add("signature_recovers_to_attested_key", false, resolvedAttestation.error);
+    } else if (!attestationAddress) {
       add(
         "signature_recovers_to_attested_key",
         false,
@@ -2623,13 +2816,6 @@ async function verifyReceipt(signatureResponse, attestation, options) {
     }
   }
   return { verified: checks.length > 0 && checks.every((check) => check.ok), checks };
-}
-
-// src/url.ts
-function stripTrailingSlashes(value) {
-  let end = value.length;
-  while (end > 0 && value[end - 1] === "/") end--;
-  return value.slice(0, end);
 }
 
 // src/aci.ts
@@ -2700,8 +2886,9 @@ async function runAciChecks(report, nonce, options = {}) {
   const quote = attestation?.evidence?.quote;
   const workloadId = report?.workload_id;
   const keysetDigest = report?.workload_keyset_digest;
-  const staleAfter = attestation?.freshness?.stale_after ?? null;
-  const sourceCommit = attestation?.source_provenance?.repo_commit ?? null;
+  const rawStaleAfter = attestation?.freshness?.stale_after;
+  const staleAfter = typeof rawStaleAfter === "number" && Number.isFinite(rawStaleAfter) ? rawStaleAfter : null;
+  const sourceCommit = typeof attestation?.source_provenance?.repo_commit === "string" ? attestation.source_provenance.repo_commit : null;
   let nonceBound = false;
   const fail = () => ({
     verified: false,
@@ -2727,11 +2914,16 @@ async function runAciChecks(report, nonce, options = {}) {
     report.api_version === void 0 || report.api_version === "aci/1",
     report.api_version === void 0 || report.api_version === "aci/1" ? void 0 : `unsupported api_version "${report.api_version}"`
   );
+  const identityKey = keyset.workload_identity?.public_key;
+  if (!identityKey || typeof identityKey.algo !== "string" || typeof identityKey.public_key !== "string") {
+    add("keyset_recomputes", false, "workload_keyset is missing a valid workload_identity.public_key");
+    return fail();
+  }
   let computedDigest;
   let computedWorkloadId;
   try {
     computedDigest = computeWorkloadKeysetDigest(keyset);
-    computedWorkloadId = computeWorkloadId(keyset.workload_identity.public_key);
+    computedWorkloadId = computeWorkloadId(identityKey);
   } catch (error) {
     add(
       "keyset_recomputes",
@@ -2767,13 +2959,21 @@ async function runAciChecks(report, nonce, options = {}) {
     debugMode ? "TD is running in DEBUG mode \u2014 its measurements mean nothing" : void 0
   );
   if (nonce !== void 0) {
-    const expectedReportData = aciReportData(workloadId, keysetDigest, nonce);
-    nonceBound = constantTimeEqual2(reportData.slice(0, 32), expectedReportData);
-    add(
-      "report_data_binds_keyset_and_nonce",
-      nonceBound,
-      nonceBound ? void 0 : `quote REPORTDATA starts ${toHex(reportData.slice(0, 32))}, statement hashes to ${toHex(expectedReportData)}`
-    );
+    if (typeof nonce !== "string" || nonce.length === 0) {
+      add(
+        "report_data_binds_keyset_and_nonce",
+        false,
+        "verification nonce must be a non-empty string"
+      );
+    } else {
+      const expectedReportData = aciReportData(workloadId, keysetDigest, nonce);
+      nonceBound = constantTimeEqual2(reportData.slice(0, 32), expectedReportData);
+      add(
+        "report_data_binds_keyset_and_nonce",
+        nonceBound,
+        nonceBound ? void 0 : `quote REPORTDATA starts ${toHex(reportData.slice(0, 32))}, statement hashes to ${toHex(expectedReportData)}`
+      );
+    }
   } else {
     add(
       "report_data_binds_keyset_and_nonce",
@@ -2819,13 +3019,20 @@ async function runAciChecks(report, nonce, options = {}) {
       }
     }
   }
-  if (staleAfter !== null) {
-    const fresh = now() <= staleAfter + clockSkewSeconds;
-    add(
-      "report_fresh",
-      fresh,
-      fresh ? void 0 : `report went stale at ${new Date(staleAfter * 1e3).toISOString()}`
-    );
+  if (rawStaleAfter !== void 0 && rawStaleAfter !== null) {
+    if (staleAfter === null) {
+      add("report_fresh", false, "report freshness stale_after is not a finite number");
+    } else {
+      const fresh = now() <= staleAfter + clockSkewSeconds;
+      let staleLabel;
+      const staleDate = new Date(staleAfter * 1e3);
+      staleLabel = Number.isNaN(staleDate.getTime()) ? `unix ${staleAfter}` : staleDate.toISOString();
+      add(
+        "report_fresh",
+        fresh,
+        fresh ? void 0 : `report went stale at ${staleLabel}`
+      );
+    }
   }
   if (dcapVerifier) {
     try {
@@ -2849,14 +3056,16 @@ async function runAciChecks(report, nonce, options = {}) {
     );
   }
   if (expectedMeasurements && measurements) {
-    const entries = Object.entries(expectedMeasurements);
+    const entries = Object.entries(expectedMeasurements).filter(([, allowed]) => allowed !== void 0);
     if (entries.length === 0) {
       add("measurements_allowed", false, "expected measurement policy is empty");
     } else {
       const normalize = (value) => value.toLowerCase().replace(/^0x/, "");
       const mismatched = entries.filter(([name, allowed]) => {
-        const values = (Array.isArray(allowed) ? allowed : [allowed]).map(normalize);
-        return !measurements[name] || !values.includes(normalize(measurements[name]));
+        const rawValues = Array.isArray(allowed) ? allowed : [allowed];
+        const values = rawValues.filter((v) => typeof v === "string").map(normalize);
+        const actualValue = Object.hasOwn(measurements, name) ? measurements[name] : void 0;
+        return !actualValue || values.length === 0 || !values.includes(normalize(actualValue));
       }).map(([name]) => name);
       add(
         "measurements_allowed",
@@ -2943,10 +3152,22 @@ function decodeSessionEvidence(session) {
   }
   return { bytes, report };
 }
-function originHost(value) {
+function canonicalOrigin(value) {
   if (!value) return null;
   try {
-    return new URL(value).host.toLowerCase();
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+function originHostname(value) {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.hostname.toLowerCase();
   } catch {
     return null;
   }
@@ -2964,11 +3185,24 @@ async function verifyAttestedSession(session, options) {
     upstreamNonceBound: upstream2?.nonceBound ?? false,
     unknownClaims
   });
+  if (!options || typeof options !== "object" || !options.expectedSessionId) {
+    add("verification_context_present", false, "expectedSessionId is required");
+    return done(null);
+  }
   if (!session || typeof session.session_id !== "string" || !Array.isArray(session.channel_binding)) {
     add("session_well_formed", false, "session record is missing session_id or channel_binding");
     return done(null);
   }
   add("session_well_formed", true);
+  add(
+    "api_version_supported",
+    session.api_version === void 0 || session.api_version === "aci/1",
+    session.api_version === void 0 || session.api_version === "aci/1" ? void 0 : `unsupported api_version "${session.api_version}"`
+  );
+  const refutedClaims = Object.entries(session?.claims ?? {}).filter(([, claim]) => claim?.status === "refuted").map(([name]) => name);
+  if (refutedClaims.length > 0) {
+    add("claims_not_refuted", false, `refuted claims: ${refutedClaims.join(", ")}`);
+  }
   let recomputed;
   try {
     recomputed = computeAttestedSessionId(session);
@@ -2991,7 +3225,9 @@ async function verifyAttestedSession(session, options) {
     session.session_id === options.expectedSessionId ? void 0 : `record is ${session.session_id}, receipt named ${options.expectedSessionId}`
   );
   if (options.expectedOrigin) {
-    const matches = originHost(session.endpoint) === originHost(options.expectedOrigin);
+    const actualOrigin = canonicalOrigin(session.endpoint);
+    const expectedOrigin = canonicalOrigin(options.expectedOrigin);
+    const matches = actualOrigin !== null && expectedOrigin !== null && actualOrigin === expectedOrigin;
     add(
       "endpoint_matches_receipt_origin",
       matches,
@@ -2999,9 +3235,14 @@ async function verifyAttestedSession(session, options) {
     );
   }
   const now = options.now ?? (() => Math.floor(Date.now() / 1e3));
-  if (typeof session.expires_at === "number") {
-    const live = now() <= session.expires_at + (options.clockSkewSeconds ?? 60);
-    add("session_within_retention", live, live ? void 0 : "session record is past its retention deadline");
+  if (session.expires_at !== void 0) {
+    const validExpiry = typeof session.expires_at === "number" && Number.isFinite(session.expires_at);
+    const live = validExpiry && now() <= session.expires_at + (options.clockSkewSeconds ?? 60);
+    add(
+      "session_within_retention",
+      live,
+      live ? void 0 : validExpiry ? "session record is past its retention deadline" : "session expires_at is not a finite number"
+    );
   }
   if (options.skipEvidence) return done(null);
   if (typeof session.evidence?.data !== "string") {
@@ -3062,11 +3303,19 @@ async function verifyAttestedSession(session, options) {
   } else if (!Array.isArray(tlsKeys)) {
     add("channel_binding_in_attested_keyset", false, "upstream keyset publishes no TLS keys");
   } else {
-    const unmatched = bindings.filter(
-      (binding) => !tlsKeys.some(
-        (key) => key.spki_sha256?.toLowerCase() === binding.spki_sha256?.toLowerCase() && (originHost(binding.origin) === null || key.domain?.toLowerCase() === originHost(binding.origin))
-      )
-    );
+    const unmatched = bindings.filter((binding) => {
+      if (typeof binding.spki_sha256 !== "string" || binding.spki_sha256.length === 0) {
+        return true;
+      }
+      const bindingHost = binding.origin !== void 0 ? originHostname(binding.origin) : null;
+      if (binding.origin !== void 0 && bindingHost === null) {
+        return true;
+      }
+      const targetSpki = binding.spki_sha256.toLowerCase();
+      return !tlsKeys.some(
+        (key) => typeof key.spki_sha256 === "string" && key.spki_sha256.toLowerCase() === targetSpki && (bindingHost === null || typeof key.domain === "string" && key.domain.toLowerCase() === bindingHost)
+      );
+    });
     add(
       "channel_binding_in_attested_keyset",
       unmatched.length === 0,
@@ -3095,12 +3344,20 @@ function createVeniceE2EE(options) {
   if (!shouldVerify && (requireDcap || requireGpu || expectedMeasurements)) {
     throw new Error("Attestation policy cannot be required when verifyAttestation is false");
   }
+  const normalizedBaseUrl = stripTrailingSlashes(baseUrl);
   let _session = null;
   let _pendingSession = null;
+  let _pendingModelId = null;
+  let _sessionGeneration = 0;
+  function assertActivePrivateKey(privateKey) {
+    if (privateKey.length !== 32 || privateKey.every((byte) => byte === 0)) {
+      throw new Error("E2EE session has been cleared \u2014 create a new session and retry.");
+    }
+  }
   async function fetchAttestation(modelId) {
     const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
     const nonce = toHex(nonceBytes);
-    const url = `${baseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
+    const url = `${normalizedBaseUrl}/api/v1/tee/attestation?model=${encodeURIComponent(modelId)}&nonce=${nonce}`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${apiKey}` }
     });
@@ -3112,49 +3369,63 @@ function createVeniceE2EE(options) {
     if (_session && _session.modelId === modelId && Date.now() - _session.created < sessionTTL) {
       return _session;
     }
-    if (_pendingSession) return _pendingSession;
-    _pendingSession = _createSessionInner(modelId);
+    if (_pendingSession && _pendingModelId === modelId) return _pendingSession;
+    const generation = ++_sessionGeneration;
+    const pending = _createSessionInner(modelId, generation);
+    _pendingSession = pending;
+    _pendingModelId = modelId;
     try {
-      return await _pendingSession;
+      return await pending;
     } finally {
-      _pendingSession = null;
-    }
-  }
-  async function _createSessionInner(modelId) {
-    const keypair = generateKeypair();
-    const { response, nonceBytes } = await fetchAttestation(modelId);
-    const modelPubKeyHex = response.signing_key || response.signing_public_key;
-    if (!modelPubKeyHex) {
-      throw new Error("No signing key in attestation response");
-    }
-    let attestation;
-    if (shouldVerify) {
-      attestation = await verifyAttestation(response, nonceBytes, {
-        dcapVerifier,
-        requireDcap,
-        gpuVerifier,
-        requireGpu,
-        expectedMeasurements,
-        expectedModelId: modelId
-      });
-      if (attestation.errors.length > 0) {
-        throw new Error(
-          `TEE attestation verification failed:
-  - ${attestation.errors.join("\n  - ")}`
-        );
+      if (_pendingSession === pending) {
+        _pendingSession = null;
+        _pendingModelId = null;
       }
     }
-    const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
-    if (_session) _session.privateKey.fill(0);
-    _session = {
-      ...keypair,
-      modelPubKeyHex,
-      aesKey,
-      modelId,
-      created: Date.now(),
-      attestation
-    };
-    return _session;
+  }
+  async function _createSessionInner(modelId, generation) {
+    const keypair = generateKeypair();
+    try {
+      const { response, nonceBytes } = await fetchAttestation(modelId);
+      const modelPubKeyHex = response.signing_key || response.signing_public_key;
+      if (!modelPubKeyHex) {
+        throw new Error("No signing key in attestation response");
+      }
+      let attestation;
+      if (shouldVerify) {
+        attestation = await verifyAttestation(response, nonceBytes, {
+          dcapVerifier,
+          requireDcap,
+          gpuVerifier,
+          requireGpu,
+          expectedMeasurements,
+          expectedModelId: modelId
+        });
+        if (attestation.errors.length > 0) {
+          throw new Error(
+            `TEE attestation verification failed:
+  - ${attestation.errors.join("\n  - ")}`
+          );
+        }
+      }
+      const aesKey = await deriveAESKey(keypair.privateKey, modelPubKeyHex);
+      const session = {
+        ...keypair,
+        modelPubKeyHex,
+        aesKey,
+        modelId,
+        created: Date.now(),
+        attestation
+      };
+      if (generation === _sessionGeneration) {
+        if (_session) _session.privateKey.fill(0);
+        _session = session;
+      }
+      return session;
+    } catch (error) {
+      keypair.privateKey.fill(0);
+      throw error;
+    }
   }
   async function encrypt(messages, session) {
     const encryptedMessages = await Promise.all(
@@ -3184,16 +3455,19 @@ function createVeniceE2EE(options) {
     };
   }
   async function decrypt(hexChunk, session) {
+    assertActivePrivateKey(session.privateKey);
     return decryptChunk(session.privateKey, hexChunk, allowPlaintextResponses);
   }
   async function* decryptStream(body, session) {
+    assertActivePrivateKey(session.privateKey);
     yield* decryptSSEStream(body, session.privateKey, allowPlaintextResponses);
   }
   async function fetchResponseSignature(modelId, requestId) {
-    const url = `${baseUrl}/api/v1/tee/signature?model=${encodeURIComponent(modelId)}&request_id=${encodeURIComponent(requestId)}`;
+    const url = `${normalizedBaseUrl}/api/v1/tee/signature?model=${encodeURIComponent(modelId)}&request_id=${encodeURIComponent(requestId)}`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey}` } });
     if (!res.ok) {
-      throw new Error(`TEE signature fetch failed (${res.status}): ${await res.text()}`);
+      const detail = await res.text().catch(() => "");
+      throw new Error(`TEE signature fetch failed (${res.status}): ${detail.slice(0, 200)}`);
     }
     return res.json();
   }
@@ -3202,6 +3476,9 @@ function createVeniceE2EE(options) {
     return response;
   }
   function clearSession() {
+    _sessionGeneration++;
+    _pendingSession = null;
+    _pendingModelId = null;
     if (_session) {
       _session.privateKey.fill(0);
       _session = null;
