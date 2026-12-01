@@ -1316,42 +1316,97 @@ var ToolCallStreamParser = class {
    */
   flush() {
     const toolCalls = [];
-    let raw = "";
-    let remainder = "";
-    if (this.openTag) {
-      const plainClose = this.buffer.indexOf(this.openTag.close);
-      const block = plainClose !== -1 ? this.buffer.slice(0, plainClose) : this.buffer;
-      const calls = this.parseBlocks(block);
-      if (calls.length > 0) {
-        toolCalls.push(...calls);
-        this.calls.push(...calls);
-        if (plainClose !== -1) {
-          remainder = this.buffer.slice(plainClose + this.openTag.close.length);
+    let content = "";
+    let plainMode = false;
+    let cursor = 0;
+    for (; ; ) {
+      let raw = "";
+      let remainder = "";
+      const callsBefore = toolCalls.length;
+      if (plainMode && !this.openTag) {
+        const opened = findFirst(this.buffer, (tag) => this.buffer.indexOf(tag.open, cursor));
+        if (!opened) {
+          raw = this.buffer.slice(cursor);
+          this.buffer = "";
+          cursor = 0;
+          const gated2 = this.gate(raw, false, true);
+          content += gated2.content;
+          toolCalls.push(...gated2.toolCalls);
+          break;
+        }
+        if (opened.index > cursor) {
+          const gated2 = this.gate(this.buffer.slice(cursor, opened.index), false, false);
+          content += gated2.content;
+          toolCalls.push(...gated2.toolCalls);
+        }
+        this.openTag = opened.tag;
+        cursor = opened.index + opened.tag.open.length;
+      }
+      if (this.openTag) {
+        const plainClose = this.buffer.indexOf(this.openTag.close, cursor);
+        const block = plainClose !== -1 ? this.buffer.slice(cursor, plainClose) : this.buffer.slice(cursor);
+        const calls = this.parseBlocks(block);
+        if (calls.length > 0) {
+          toolCalls.push(...calls);
+          this.calls.push(...calls);
+          if (plainClose !== -1) {
+            const afterClose = plainClose + this.openTag.close.length;
+            if (plainMode) {
+              this.openTag = null;
+              cursor = afterClose;
+              const gatedHead = this.gate("", true, false);
+              content += gatedHead.content;
+              toolCalls.push(...gatedHead.toolCalls);
+              if (cursor < this.buffer.length) continue;
+              this.buffer = "";
+              cursor = 0;
+              const gatedEnd = this.gate("", false, true);
+              content += gatedEnd.content;
+              toolCalls.push(...gatedEnd.toolCalls);
+              break;
+            }
+            remainder = this.buffer.slice(afterClose);
+          }
+        } else if (plainMode && plainClose !== -1) {
+          const afterClose = plainClose + this.openTag.close.length;
+          const gatedRaw = this.gate(
+            this.openTag.open + block + this.openTag.close,
+            false,
+            afterClose >= this.buffer.length
+          );
+          content += gatedRaw.content;
+          toolCalls.push(...gatedRaw.toolCalls);
+          this.openTag = null;
+          cursor = afterClose;
+          if (cursor < this.buffer.length) continue;
+          this.buffer = "";
+          cursor = 0;
+          break;
+        } else {
+          raw = this.openTag.open + this.buffer.slice(cursor);
         }
       } else {
-        raw = this.openTag.open + this.buffer;
+        raw = this.buffer.slice(cursor);
       }
-    } else {
-      raw = this.buffer;
+      this.buffer = "";
+      this.openTag = null;
+      cursor = 0;
+      if (remainder) {
+        const gatedHead = this.gate(raw, toolCalls.length > callsBefore, false);
+        content += gatedHead.content;
+        toolCalls.push(...gatedHead.toolCalls);
+        const pushedTail = this.push(remainder);
+        content += pushedTail.content;
+        toolCalls.push(...pushedTail.toolCalls);
+        if (this.openTag) plainMode = true;
+        continue;
+      }
+      const gated = this.gate(raw, toolCalls.length > callsBefore, true);
+      content += gated.content;
+      toolCalls.push(...gated.toolCalls);
+      break;
     }
-    this.buffer = "";
-    this.openTag = null;
-    if (remainder) {
-      const gatedHead = this.gate(raw, toolCalls.length > 0, false);
-      const pushedTail = this.push(remainder);
-      const flushedTail = this.flush();
-      return {
-        content: gatedHead.content + pushedTail.content + flushedTail.content,
-        toolCalls: [
-          ...toolCalls,
-          ...gatedHead.toolCalls,
-          ...pushedTail.toolCalls,
-          ...flushedTail.toolCalls
-        ]
-      };
-    }
-    const gated = this.gate(raw, toolCalls.length > 0, true);
-    return { content: gated.content, toolCalls: [...toolCalls, ...gated.toolCalls] };
+    return { content, toolCalls };
   }
   /** Every tool call parsed so far. */
   get toolCalls() {
@@ -1392,12 +1447,21 @@ var ToolCallStreamParser = class {
     let consumedEnd = this.held.length;
     let jsonCandidate = null;
     if (isFenced) {
-      const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```/i.exec(this.held);
-      if (!fenced) return atEnd ? release() : { content: "", toolCalls: [] };
-      const innerSpan = firstJsonValueSpan(fenced[1]);
-      if (!innerSpan) return release();
-      jsonCandidate = innerSpan.value;
-      consumedEnd = fenced[0].length;
+      const openFence = /^\s*```(?:json)?\s*/i.exec(this.held);
+      const bodyStart = openFence ? openFence[0].length : 0;
+      const span = firstJsonValueSpan(this.held.slice(bodyStart));
+      if (!span) return atEnd ? release() : { content: "", toolCalls: [] };
+      jsonCandidate = span.value;
+      const jsonEnd = bodyStart + span.end;
+      const afterJson = this.held.slice(jsonEnd);
+      const closeFence = /^\s*```/.exec(afterJson);
+      if (closeFence) {
+        consumedEnd = jsonEnd + closeFence[0].length;
+      } else if (!atEnd && /^\s*`{0,2}$/.test(afterJson)) {
+        return { content: "", toolCalls: [] };
+      } else {
+        consumedEnd = jsonEnd;
+      }
     } else {
       const span = firstJsonValueSpan(this.held);
       if (!span) return atEnd ? release() : { content: "", toolCalls: [] };

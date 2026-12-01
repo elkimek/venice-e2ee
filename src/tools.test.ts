@@ -762,6 +762,61 @@ describe('untagged tool calls', () => {
     expect(content).toBe('');
   });
 
+  it('recovers a fenced call whose JSON string arguments contain triple backticks', () => {
+    const writeTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'write',
+        parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      },
+    };
+    const { content, toolCalls } = parseToolCalls(
+      '```json\n{"name":"write","arguments":{"text":"```\\ncode\\n```"}}\n```',
+      { tools: [writeTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ text: '```\ncode\n```' });
+    expect(content).toBe('');
+  });
+
+  it('recovers a fenced call even when the model omits the closing fence', () => {
+    const { content, toolCalls } = parseToolCalls(
+      '```json\n{"name": "get_weather", "arguments": {"city": "Vienna"}}',
+      { tools: [weatherTool] }
+    );
+    expect(toolCalls).toHaveLength(1);
+    expect(JSON.parse(toolCalls[0].function.arguments)).toEqual({ city: 'Vienna' });
+    expect(content).toBe('');
+  });
+
+  it('consumes a closing fence split across stream chunks after a fenced call', () => {
+    const parser = new ToolCallStreamParser({ tools: [weatherTool] });
+    const a = parser.push('```json\n{"name":"get_weather","arguments":{"city":"Vienna"}}\n`');
+    expect(a.content).toBe('');
+    expect(a.toolCalls).toHaveLength(0);
+    const b = parser.push('`` trailing');
+    const c = parser.flush();
+    expect([...b.toolCalls, ...c.toolCalls]).toHaveLength(1);
+    expect(b.content + c.content).toBe(' trailing');
+  });
+
+  it('handles thousands of consecutive unbalanced-quote blocks without overflowing the stack', () => {
+    const readTool: ToolDefinition = {
+      type: 'function',
+      function: {
+        name: 'read',
+        parameters: { type: 'object', properties: { filePath: { type: 'string' } } },
+      },
+    };
+    // Backslash + quote keeps findTagOutsideJsonString inside a string across
+    // every subsequent block, exercising flush() recovery 3,000 times in a row.
+    const unit = '<tool_call>read\n<arg_key>filePath</arg_key>\n<arg_value>\\"/a</arg_value></tool_call>';
+    const repeated = unit.repeat(3_000);
+    const { content, toolCalls } = parseToolCalls(repeated, { tools: [readTool] });
+    expect(toolCalls).toHaveLength(3_000);
+    expect(content).toBe('');
+  });
+
   it('streams non-JSON fenced code blocks immediately instead of buffering', () => {
     const parser = new ToolCallStreamParser({ tools: [weatherTool] });
     const first = parser.push('```python\nprint("hi")\n');
