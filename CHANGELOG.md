@@ -2,6 +2,37 @@
 
 This changelog summarizes user-visible changes to `venice-e2ee`. It also calls out the privacy and verification limits that matter when deciding whether to use a release.
 
+## 0.5.6 — 2026-12-01
+
+### Attestation, receipt, ACI, and attested-session hardening
+
+- `verifyAttestation()` now cross-checks `signing_address` against the Ethereum address derived from `signing_key` when present, and `verifyReceipt()` derives and cross-checks the attested address from `attestation.signing_key` (or `signing_public_key`) before accepting a top-level EIP-191 receipt signature. Previously a server could pair a genuine `signing_key` and quote with a different `signing_address`.
+- `verifyAttestation()` now gates `verificationLevel: 'dcap'` and `'measured'` on `nonceVerified && signingKeyBound && !debugMode` so a DCAP pass on a debug-mode, wrong-nonce, or unbound quote reports `'none'`.
+- `parseTdxQuote()` now validates quote header version and supports both Intel TDX Quote v4 (body offset 48) and Quote v5 (TD10/TD15 body offset 54 with body-size bounds checks), uses unsigned 32-bit parsing for `teeType`, and strips base64 whitespace before padding.
+- Listed-but-`undefined`, empty, or non-string entries in `expectedMeasurements` now fail closed in both `verifyAttestation()` and `verifyAciAttestation()` instead of throwing or being skipped. Malformed `freshness.stale_after`, non-string `response.nonce`, empty ACI nonces, and malformed `workload_identity.public_key` entries also report failed checks rather than throwing.
+- `verifyAttestedSession()` now enforces full HTTP(S) origin equality (rejecting scheme mismatches and missing/unparseable endpoints), requires non-empty `spki_sha256` strings in channel-binding checks, validates `api_version`, flags `refuted` claims, and fails closed when options are omitted.
+- Default security boundaries are unchanged: `binding` mode still does not authenticate Intel quote signatures without a `DcapVerifier`, NVIDIA attestation still does not prove GPU/TDX co-location, and relayed upstream ACI reports still fail closed without a published gateway nonce.
+
+### Client session, crypto, SSE stream, and NRAS hardening
+
+- `createVeniceE2EE().createSession()` now deduplicates concurrent calls per `modelId` and tracks session generations so concurrent calls for different models receive their own sessions and `clearSession()` prevents in-flight creations from repopulating the cache. Ephemeral private keys are zeroized on creation failure, `baseUrl` strips trailing slashes, and `fetchResponseSignature()` truncates error bodies.
+- `decryptSSEStream()` snapshots and zeroizes its per-stream private-key copy in `finally` so a session refresh or model switch does not break an active stream mid-flight, while `decryptChunk()` / `decryptStream()` reject cleared sessions with a clear error.
+- `decryptSSEStream()` now accepts spec-compliant `data:` lines without an optional trailing space (`data:{...}`, `data:[DONE]`), rejects non-object JSON payloads as malformed events, caps unterminated SSE line buffers at 16 MiB, and cancels unfinished readers on early exit or error.
+- `decryptChunk()` now requires even hex length when detecting ciphertext (fixing odd-length hex passthrough when `allowPlaintext` is true), `deriveAESKey()` normalizes `0x`-prefixed and 128-char uncompressed public keys consistently with `deriveEthAddress()`, and `encryptMessage()` validates 65-byte uncompressed client public keys.
+- `createNrasTokenVerifier()` now verifies the JWK public key specifically against the leaf certificate's `SubjectPublicKeyInfo`, enforces strict RFC 5280 ASN.1 timestamps and DER TLV bounds, and separates TTL-expiry refreshes from unknown-`kid` rate limiting. `createNvidiaVerifier()` rejects non-object JSON `nvidia_payload` inputs before contacting NRAS.
+- Package root now also re-exports the `GpuVerifier`, `GpuVerifyResult`, and `NvidiaGpuClaims` types, and `createDcapVerifier()` distinguishes missing optional `@phala/dcap-qvl` from other module-load errors.
+
+### Tool-call parser resilience
+
+- `ToolCallStreamParser.flush()` now runs iteratively with O(1) stack depth and linear fallback scanning while preserving JSON string boundaries, chained opening-tag separators, and trailing prose or calls after unbalanced-quote recovery.
+- `ToolCallStreamParser.gate()` now recognizes plain markdown fences (` ``` `) without a `json` tag, handles triple backticks inside fenced JSON string arguments, recovers fenced calls with omitted or chunk-split closing fences, preserves trailing prose, and avoids buffering non-JSON code fences.
+- `flattenMessageContent()` now throws on plain non-array objects instead of coercing them to `"[object Object]"`.
+
+### Packaging, CI, and development dependencies
+
+- Added `"engines": { "node": ">=20" }` to `package.json`, added a browser-bundle smoke test to CI, and expanded unit and regression test coverage across session lifecycle and verification paths.
+- Updated `vitest` to 5.1.2 and `actions/dependency-review-action` to 5.0.1.
+
 ## 0.5.5 — 2026-11-03
 
 ### In-band stream errors are surfaced
