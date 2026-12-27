@@ -98,7 +98,7 @@ async function buildSession(overrides: {
     ],
     claims: {
       tee_attested: { status: 'asserted' as const, source: 'verifier_derived', reason: 'ok' },
-      gpu_attested: { status: 'unknown' as const },
+      no_unattested_accelerators: { status: 'unknown' as const },
     },
     evidence: overrides.omitEvidence
       ? { digest }
@@ -135,7 +135,7 @@ describe('computeAttestedSessionId', () => {
     expect(
       computeAttestedSessionId({
         ...session,
-        claims: { ...session.claims, gpu_attested: { status: 'asserted' } },
+        claims: { ...session.claims, no_unattested_accelerators: { status: 'asserted' } },
       })
     ).not.toBe(session.session_id);
     expect(
@@ -163,7 +163,7 @@ describe('verifyAttestedSession', () => {
     expect(result.verified).toBe(false);
     expect(result.checks.map((c) => c.name)).toContain('upstream.dcap_verified');
     expect(result.checks.map((c) => c.name)).toContain('channel_binding_in_attested_keyset');
-    expect(result.unknownClaims).toEqual(['gpu_attested']);
+    expect(result.unknownClaims).toEqual(['no_unattested_accelerators']);
   });
 
   it('never reports the second hop as nonce-bound', async () => {
@@ -188,7 +188,7 @@ describe('verifyAttestedSession', () => {
     const session = await buildSession();
     const tampered = {
       ...session,
-      claims: { ...session.claims, gpu_attested: { status: 'asserted' as const } },
+      claims: { ...session.claims, no_unattested_accelerators: { status: 'asserted' as const } },
     };
     const result = await verifyAttestedSession(tampered, {
       expectedSessionId: session.session_id,
@@ -372,6 +372,32 @@ describe('verifyAttestedSession', () => {
     expect(result.verified).toBe(false);
     expect(failed(result)).toContain('api_version_supported');
     expect(failed(result)).toContain('claims_not_refuted');
+  });
+
+  it('reports the accelerator claim under its current and former name', async () => {
+    // Older gateways send `gpu_attested`; newer ones `no_unattested_accelerators`.
+    for (const name of ['no_unattested_accelerators', 'gpu_attested']) {
+      const session = await buildSession();
+      session.claims = { tee_attested: session.claims.tee_attested, [name]: { status: 'unknown' } };
+      session.session_id = computeAttestedSessionId(session);
+      const unknown = await verifyAttestedSession(session, {
+        expectedSessionId: session.session_id,
+        skipEvidence: true,
+      });
+      expect(unknown.unknownClaims).toEqual([name]);
+
+      session.claims[name] = { status: 'refuted', reason: 'unattested accelerator attached' };
+      session.session_id = computeAttestedSessionId(session);
+      const refuted = await verifyAttestedSession(session, {
+        expectedSessionId: session.session_id,
+        skipEvidence: true,
+      });
+      expect(refuted.checks).toContainEqual({
+        name: 'claims_not_refuted',
+        ok: false,
+        detail: `refuted claims: ${name}`,
+      });
+    }
   });
 
   it('fails closed when options are omitted by an untyped caller', async () => {
