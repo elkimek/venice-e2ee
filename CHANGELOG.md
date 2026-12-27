@@ -2,6 +2,18 @@
 
 This changelog summarizes user-visible changes to `venice-e2ee`. It also calls out the privacy and verification limits that matter when deciding whether to use a release.
 
+## 0.5.7 — 2026-12-27
+
+### Cryptographic dependency updates and browser bundle refresh
+
+- Updated the locked `@noble/secp256k1` dependency from 3.2.0 to 3.3.0 (stricter input validation, explicit HMAC key length for `importKey`, and verification improvements) and `@noble/hashes` from 2.4.0 to 2.5.1 (performance improvements, minor input-validation fixes, and the 2.5.1 big-endian / large-input blake2/blake3 fixes), and regenerated the committed browser bundle (`dist/venice-e2ee.browser.js`).
+- Wire formats, message encryption, signature verification, and default attestation security boundaries are unchanged: `binding` mode still does not authenticate Intel quote signatures without a `DcapVerifier`, NVIDIA attestation still does not prove GPU/TDX co-location, and relayed upstream ACI reports still fail closed without a published gateway nonce.
+
+### Attested-session claim compatibility tests and toolchain maintenance
+
+- Updated attested-session tests for the RedPill / Phala Cloud gateway's rename of `gpu_attested` to `no_unattested_accelerators` and added explicit regression coverage verifying both claim names are handled identically for `unknown` and `refuted` statuses (contributed by Hang Yin in #45).
+- Updated `typescript` to 7.1.2 (regenerating committed source maps in `dist/`) and updated the pinned `actions/setup-node` workflow action to 7.2.0.
+
 ## 0.5.6 — 2026-12-01
 
 ### Attestation, receipt, ACI, and attested-session hardening
