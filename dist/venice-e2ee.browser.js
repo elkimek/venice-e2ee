@@ -30,14 +30,26 @@ var abytes = (value, length, title = "") => {
     throw new TypeError(message);
   throw new RangeError(message);
 };
+var abool = (value, title) => {
+  if (typeof value !== "boolean")
+    throw new TypeError(`"${title}" expected boolean, got type=${typeof value}`);
+  return value;
+};
 var cloneBytes = (value) => Uint8Array.from(value);
 var snapshotBytes = (value, title, length) => cloneBytes(abytes(value, length, title));
 var padh = (n, pad) => n.toString(16).padStart(pad, "0");
+var hexes = /* @__PURE__ */ Array.from({ length: 256 }, (_, i) => padh(i, 2));
 var bytesToHex = (bytes) => {
+  const batch = [];
   let hex = "";
-  for (const byte of abytes(bytes))
-    hex += padh(byte, 2);
-  return hex;
+  for (const byte of abytes(bytes)) {
+    batch.push(hexes[byte]);
+    if (batch.length === 4096) {
+      hex += batch.join("");
+      batch.length = 0;
+    }
+  }
+  return hex + batch.join("");
 };
 var hexToBytes = (hex) => {
   const e = "hex invalid";
@@ -72,6 +84,10 @@ var concatBytes = (...arrays) => {
   return res;
 };
 var randomBytes = (len = L) => {
+  if (typeof len !== "number")
+    throw new TypeError('"len" expected number, got ' + typeof len);
+  if (!Number.isSafeInteger(len) || len < 0)
+    throw new RangeError('"len" expected non-negative safe integer, got ' + len);
   const c = globalThis?.crypto;
   if (typeof c?.getRandomValues !== "function")
     throw new Error("crypto.getRandomValues must be defined, consider polyfill");
@@ -80,7 +96,7 @@ var randomBytes = (len = L) => {
 var big = BigInt;
 var arange = (n, min, max, msg = "bad number: out of range") => {
   if (typeof n !== "bigint")
-    throw new TypeError(msg);
+    throw new TypeError("bad number: expected bigint, got " + typeof n);
   if (min <= n && n < max)
     return n;
   throw new RangeError(msg);
@@ -268,6 +284,7 @@ var Point = class _Point {
    * @param safe safe mode guards against timing attacks; unsafe mode is faster
    */
   multiply(n, safe = true) {
+    abool(safe, "safe");
     if (!safe && n === 0n)
       return I;
     FnIsValidNot0(n);
@@ -276,7 +293,7 @@ var Point = class _Point {
     if (this.equals(G))
       return wNAF(n).p;
     let p = I;
-    let f = G;
+    let f = I;
     let d = this;
     for (let i = 0; safe ? i < 256 : n > 0n; i++) {
       if (n & 1n)
@@ -305,15 +322,18 @@ var Point = class _Point {
   }
   /** Checks if the point is valid and on-curve. */
   assertValidity() {
+    if (this.is0())
+      throw new RangeError("bad point: ZERO");
     const { x, y } = this.toAffine();
     FpIsValidNot0(x);
     FpIsValidNot0(y);
     if (M(y * y) !== koblitz(x))
-      throw new Error(E_BADPOINT);
+      throw new RangeError(E_BADPOINT);
     return this;
   }
   /** Converts point to 33/65-byte Uint8Array. */
   toBytes(isCompressed = true) {
+    abool(isCompressed, "isCompressed");
     const { x, y } = this.assertValidity().toAffine();
     const x32b = numTo32b(x);
     if (isCompressed)
@@ -351,6 +371,8 @@ var isValidSecretKey = (secretKey) => {
   }
 };
 var isValidPublicKey = (publicKey, isCompressed) => {
+  if (isCompressed !== void 0)
+    abool(isCompressed, "isCompressed");
   try {
     const l = publicKey.length;
     if (isCompressed === true && l !== 33)
@@ -368,18 +390,20 @@ var assertRecoveryBit = (recovery) => {
   throw new Error("invalid recovery id");
 };
 var assertSigFormat = (format) => {
+  if (format === void 0)
+    return;
+  if (typeof format !== "string")
+    throw new TypeError('"format" expected string, got type=' + typeof format);
   if (format === "der")
-    throw new Error('Signature format "der" is not supported: switch to noble-curves');
-  if (format != null && format !== SIG_COMPACT && format !== SIG_RECOVERED)
-    throw new Error("Signature format must be one of: compact, recovered, der");
+    throw new RangeError('Signature format "der" is not supported: switch to noble-curves');
+  if (format !== SIG_COMPACT && format !== SIG_RECOVERED)
+    throw new RangeError("Signature format must be one of: compact, recovered, der");
 };
 var assertSigLength = (sig, format = SIG_COMPACT) => {
   assertSigFormat(format);
-  const bytes = abytes(sig, void 0, "signature");
-  const len = 64 + Number(format === SIG_RECOVERED);
-  if (bytes.length !== len)
-    throw new Error(`Signature format "${format}" expects Uint8Array with length ${len}`);
-  return bytes;
+  if (sig instanceof Signature)
+    throw new TypeError("Signature must be in Uint8Array, use .toBytes()");
+  return abytes(sig, 64 + Number(format === SIG_RECOVERED), "signature");
 };
 var Signature = class _Signature {
   r;
@@ -435,12 +459,19 @@ var SIG_RECOVERED = "recovered";
 var _sha = "SHA-256";
 var hashes = {
   hmacSha256Async: async (key, message) => {
+    abytes(key, void 0, "key");
     const s = subtle();
-    const k = await s.importKey("raw", key, { name: "HMAC", hash: _sha }, false, ["sign"]);
-    return new Uint8Array(await s.sign("HMAC", k, message));
+    const m = snapshotBytes(message, "message");
+    try {
+      const algo = { name: "HMAC", hash: _sha, length: key.length * 8 };
+      const k = await s.importKey("raw", key, algo, false, ["sign"]);
+      return new Uint8Array(await s.sign("HMAC", k, m));
+    } finally {
+      m.fill(0);
+    }
   },
   hmacSha256: void 0,
-  sha256Async: async (msg) => new Uint8Array(await subtle().digest(_sha, msg)),
+  sha256Async: async (msg) => new Uint8Array(await subtle().digest(_sha, abytes(msg, void 0, "message"))),
   sha256: void 0
 };
 var prepMsg = (msg, prehash, async_) => {
@@ -451,8 +482,6 @@ var prepMsg = (msg, prehash, async_) => {
 };
 var _verify = (sig, messageHash, publicKey, opts) => {
   const [lowS, , format] = opts;
-  if (sig instanceof Signature)
-    throw new Error("Signature must be in Uint8Array, use .toBytes()");
   assertSigLength(sig, format);
   abytes(publicKey, void 0, "publicKey");
   try {
@@ -470,13 +499,36 @@ var _verify = (sig, messageHash, publicKey, opts) => {
     return false;
   }
 };
+var hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+var getOption = (opts, key) => {
+  if (hasOwn(opts, key))
+    return opts[key];
+  if (!(key in opts))
+    return void 0;
+  for (let p = Object.getPrototypeOf(opts); p !== null; p = Object.getPrototypeOf(p)) {
+    if (!hasOwn(p, key))
+      continue;
+    if (p === Object.prototype)
+      return void 0;
+    throw new TypeError(`"${key}" option must be an own property`);
+  }
+  return void 0;
+};
+var boolOption = (opts, key) => {
+  const value = getOption(opts, key);
+  return value === void 0 ? true : abool(value, key);
+};
 var setDefaults = (opts, own = false) => {
-  const e = opts.extraEntropy;
+  if (typeof opts !== "object" || opts === null || Array.isArray(opts) || ArrayBuffer.isView(opts) || Object.prototype.toString.call(opts) !== "[object Object]")
+    throw new TypeError("expected valid options object");
+  const e = getOption(opts, "extraEntropy");
+  const format = getOption(opts, "format");
+  assertSigFormat(format);
   return [
-    opts.lowS ?? true,
-    opts.prehash ?? true,
-    opts.format ?? SIG_COMPACT,
-    own && e != null && typeof e !== "boolean" ? snapshotBytes(e, "extraEntropy") : e
+    boolOption(opts, "lowS"),
+    boolOption(opts, "prehash"),
+    format ?? SIG_COMPACT,
+    own && e !== void 0 && typeof e !== "boolean" ? snapshotBytes(e, "extraEntropy") : e
   ];
 };
 var verify = (signature, message, publicKey, opts = {}) => {
@@ -495,8 +547,10 @@ var _recover = (signature, messageHash, isCompressed) => {
   return doubleScalarMulUns(R, modN(-h * ir), modN(s * ir)).toBytes(isCompressed);
 };
 var recoverPublicKey = (signature, message, opts = {}) => {
-  const msg = prepMsg(message, setDefaults(opts)[1], false);
-  return _recover(signature, msg, opts.isCompressed ?? true);
+  const prehash = setDefaults(opts)[1];
+  const isCompressed = boolOption(opts, "isCompressed");
+  const msg = prepMsg(message, prehash, false);
+  return _recover(signature, msg, isCompressed);
 };
 var getSharedSecret = (secretKeyA, publicKeyB, isCompressed = true) => {
   return Point.fromBytes(publicKeyB).multiply(secretKeyToScalar(secretKeyA)).toBytes(isCompressed);
@@ -1652,7 +1706,7 @@ function anumber(n, title = "") {
     throw new RangeError(atitle(title) + "expected integer >= 0, got " + n);
   return n;
 }
-function abool(value, title = "") {
+function abool2(value, title = "") {
   if (typeof value !== "boolean")
     throw new TypeError(atitle(title) + "expected boolean, got type=" + typeof value);
   return value;
@@ -1849,7 +1903,7 @@ var Keccak = class _Keccak {
     anumber(blockLen, "blockLen");
     anumber(suffix, "suffix");
     anumber(rounds, "rounds");
-    abool(enableXOF, "enableXOF");
+    abool2(enableXOF, "enableXOF");
     this.blockLen = blockLen;
     this.suffix = suffix;
     this.outputLen = outputLen;
